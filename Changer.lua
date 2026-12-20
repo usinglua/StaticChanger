@@ -243,10 +243,12 @@ end)
 local mounts=setmetatable({},{__mode="k"})
 local hidden=setmetatable({},{__mode="k"})
 
+-- NON-BLOCKING MeshPart creation (no 8s freeze)
 local function newMeshPart(meshId)
     local id=assetId(meshId)
     if id then
-        local tpl=getMeshTemplate("rbxassetid://"..id)
+        local url="rbxassetid://"..id
+        local tpl=peekTemplate(url)
         if tpl then return tpl:Clone() end
     end
     local mp=Instance.new("MeshPart")
@@ -391,40 +393,81 @@ local function applyWeaponMesh(part,d,weaponType)
     end
 end
 
-local InventoryModule = pcall(function() return require(game.ReplicatedStorage.Modules.InventoryModule) end) and require(game.ReplicatedStorage.Modules.InventoryModule) or nil
-local ProfileData = pcall(function() return require(game.ReplicatedStorage.Modules.ProfileData) end) and require(game.ReplicatedStorage.Modules.ProfileData) or nil
-local Sync = pcall(function() return require(game.ReplicatedStorage.Database.Sync) end) and require(game.ReplicatedStorage.Database.Sync) or nil
+local function safeRequire(path)
+    local ok,res=pcall(require,path)
+    return ok and res or nil
+end
+local InventoryModule=safeRequire(game.ReplicatedStorage.Modules.InventoryModule)
+local ProfileData=safeRequire(game.ReplicatedStorage.Modules.ProfileData)
+local Sync=safeRequire(game.ReplicatedStorage.Database.Sync)
 
--- === SAFE INVENTORY PUSH (with nil-function checks) ===
-local function pushInventory()
-    local pushed = false
-    pcall(function()
-        if not InventoryModule or not InventoryModule.MyInventory then return end
-        local tbl = filtergc("table", {Keys={"UpdateInventory"}}, true)
-        if not tbl or type(tbl.UpdateInventory) ~= "function" then return end
-        local UpdateInventory = tbl.UpdateInventory
+-- === CACHED INVENTORY PUSH (fast, no freeze on click) ===
+local cachedUpdate=nil
+local scanningUpdater=false
 
-        local islclosureFn = rawget(_G, "islclosure") or rawget(genv, "islclosure")
-        local debugGetUpvalues = debug and debug.getupvalues
-        local debugInfo = debug and debug.info
-        if type(islclosureFn) ~= "function" or type(debugGetUpvalues) ~= "function" or type(debugInfo) ~= "function" then
-            return
-        end
-
-        for _, func in pairs(getgc()) do
-            local ok1, isl = pcall(islclosureFn, func)
-            if ok1 and isl then
-                local upvals = debugGetUpvalues(func)
-                if upvals and #upvals == 2 then
-                    local arg2 = upvals[2]
-                    if arg2 and typeof(arg2) == "Instance" then
-                        local ok2, line = pcall(debugInfo, func, "l")
-                        if ok2 and line == 122 then
-                            local ok3 = pcall(UpdateInventory, arg2, InventoryModule.MyInventory)
-                            if ok3 then pushed = true end
-                        end
+local function findUpdater()
+    if cachedUpdate then return cachedUpdate end
+    if type(filtergc)~="function" or type(getgc)~="function" then return nil end
+    local tbl=filtergc("table",{Keys={"UpdateInventory"}},true)
+    if not tbl or type(tbl.UpdateInventory)~="function" then return nil end
+    local UpdateInventory=tbl.UpdateInventory
+    local gc=getgc()
+    if type(gc)~="table" then return nil end
+    local islFn=rawget(_G,"islclosure") or (genv and rawget(genv,"islclosure"))
+    for _,func in pairs(gc) do
+        if type(func)=="function" then
+            local isLua=false
+            if type(islFn)=="function" then
+                local ok,r=pcall(islFn,func)
+                if ok and r then isLua=true end
+            else
+                local ok,r=pcall(iscclosure,func)
+                if ok and not r then isLua=true end
+            end
+            if isLua and debug and type(debug.info)=="function" then
+                local okInfo,line=pcall(debug.info,func,"l")
+                if okInfo and line==122 then
+                    local arg2=nil
+                    if type(debug.getupvalue)=="function" then
+                        local okU,_,val=pcall(debug.getupvalue,func,2)
+                        if okU then arg2=val end
+                    elseif type(debug.getupvalues)=="function" then
+                        local okU,vals=pcall(debug.getupvalues,func)
+                        if okU and type(vals)=="table" then arg2=vals[2] end
+                    end
+                    if arg2~=nil then
+                        cachedUpdate={fn=UpdateInventory,arg=arg2}
+                        return cachedUpdate
                     end
                 end
+            end
+        end
+    end
+    return nil
+end
+
+local function pushInventory()
+    local pushed=false
+    if cachedUpdate then
+        pcall(function()
+            cachedUpdate.fn(cachedUpdate.arg,InventoryModule and InventoryModule.MyInventory or nil)
+            pushed=true
+        end)
+    elseif not scanningUpdater then
+        scanningUpdater=true
+        task.spawn(function()
+            pcall(findUpdater)
+            scanningUpdater=false
+        end)
+    end
+    pcall(function()
+        local rs=game:GetService("ReplicatedStorage")
+        local remotes=rs:FindFirstChild("Remotes")
+        if remotes then
+            local inv=remotes:FindFirstChild("Inventory")
+            if inv then
+                local ev=inv:FindFirstChild("InventoryDataChanged")
+                if ev and ev:IsA("RemoteEvent") then ev:Fire() end
             end
         end
     end)
@@ -432,569 +475,567 @@ local function pushInventory()
 end
 
 local function autoRefreshCharacter(delay)
-    task.delay(delay or 0.35, function()
+    task.delay(delay or 0.35,function()
         pcall(function()
-            if not LocalPlayer or typeof(LocalPlayer) ~= "Instance" then return end
-            local char = LocalPlayer.Character
-            if char and typeof(char) == "Instance" and char.Parent then
-                local hum = char:FindFirstChildOfClass("Humanoid")
-                if hum and hum.Health > 0 then hum.Health = 0 end
+            if not LocalPlayer or typeof(LocalPlayer)~="Instance" then return end
+            local char=LocalPlayer.Character
+            if char and typeof(char)=="Instance" and char.Parent then
+                local hum=char:FindFirstChildOfClass("Humanoid")
+                if hum and hum.Health>0 then hum.Health=0 end
             end
         end)
     end)
 end
 
 local function unlockAll(shouldPush)
-    local granted, blockedCount = 0, 0
-    if not Sync or not Sync.Weapons or not ProfileData or not ProfileData.Weapons or not ProfileData.Weapons.Owned then
-        return 0, false
-    end
-    for name, itemData in pairs(Sync.Weapons) do
-        if type(itemData) == "table" then
-            itemData.SortWithinGroup = itemData.SortWithinGroup or 0
-            itemData.SortGroup = itemData.SortGroup or nil
-            itemData.Name = itemData.Name or itemData.ItemName or name
-            itemData.Rarity = itemData.Rarity or "Common"
-            if isBlocked(name, data[name] or {Meta={ItemName=itemData.ItemName or itemData.Name}}) then
-                blockedCount = blockedCount + 1
+    local granted,blockedCount=0,0
+    if not Sync or not Sync.Weapons or not ProfileData or not ProfileData.Weapons or not ProfileData.Weapons.Owned then return 0,false end
+    for name,itemData in pairs(Sync.Weapons) do
+        if type(itemData)=="table" then
+            itemData.SortWithinGroup=itemData.SortWithinGroup or 0
+            itemData.SortGroup=itemData.SortGroup or nil
+            itemData.Name=itemData.Name or itemData.ItemName or name
+            itemData.Rarity=itemData.Rarity or "Common"
+            if isBlocked(name,data[name] or {Meta={ItemName=itemData.ItemName or itemData.Name}}) then
+                blockedCount=blockedCount+1
             else
-                local d = getWeaponData(name) or getWeaponData(itemData.ItemName) or getWeaponData(itemData.Name)
-                if d then ProfileData.Weapons.Owned[name] = 1 granted = granted + 1 end
+                local d=getWeaponData(name) or getWeaponData(itemData.ItemName) or getWeaponData(itemData.Name)
+                if d then ProfileData.Weapons.Owned[name]=1 granted=granted+1 end
             end
         end
     end
-    log(("granted %d weapons, blocked %d"):format(granted, blockedCount))
-    local pushed = shouldPush and pushInventory() or false
-    return granted, pushed
+    log(("granted %d weapons, blocked %d"):format(granted,blockedCount))
+    local pushed=shouldPush and pushInventory() or false
+    return granted,pushed
 end
 
 -- === CONFIGS ===
-local Configs = { list = {}, autoload = "" }
-local CONFIGS_FILE = "StaticChangerConfigs.json"
+local Configs={list={},autoload=""}
+local CONFIGS_FILE="StaticChangerConfigs.json"
 
 local function configSanitize(name)
-    local s = trim(name):gsub("%c", "")
-    local len = utf8.len(s)
-    if not len then s = s:gsub("[\128-\255]", "") len = #s end
-    if len > 24 then s = s:sub(1, utf8.offset(s, 25) - 1) end
+    local s=trim(name):gsub("%c","")
+    local len=utf8.len(s)
+    if not len then s=s:gsub("[\128-\255]","") len=#s end
+    if len>24 then s=s:sub(1,utf8.offset(s,25)-1) end
     return trim(s)
 end
 
 local function configsLoad()
-    Configs.list = {} Configs.autoload = ""
+    Configs.list={} Configs.autoload=""
     if not isfile(CONFIGS_FILE) then return end
-    local ok, raw = pcall(readfile, CONFIGS_FILE)
+    local ok,raw=pcall(readfile,CONFIGS_FILE)
     if not ok or not raw then return end
-    local ok2, decoded = pcall(function() return game:GetService("HttpService"):JSONDecode(raw) end)
-    if not ok2 or type(decoded) ~= "table" then return end
-    if type(decoded.configs) == "table" then
-        for name, cfg in pairs(decoded.configs) do
-            if type(name) == "string" and type(cfg) == "table" then
-                Configs.list[name] = {
-                    owned = type(cfg.owned) == "table" and cfg.owned or {},
-                    created = tonumber(cfg.created) or os.time(),
-                    updated = tonumber(cfg.updated) or os.time(),
+    local ok2,decoded=pcall(function() return game:GetService("HttpService"):JSONDecode(raw) end)
+    if not ok2 or type(decoded)~="table" then return end
+    if type(decoded.configs)=="table" then
+        for name,cfg in pairs(decoded.configs) do
+            if type(name)=="string" and type(cfg)=="table" then
+                Configs.list[name]={
+                    owned=type(cfg.owned)=="table" and cfg.owned or {},
+                    created=tonumber(cfg.created) or os.time(),
+                    updated=tonumber(cfg.updated) or os.time(),
                 }
             end
         end
     end
-    if type(decoded.autoload) == "string" and Configs.list[decoded.autoload] then
-        Configs.autoload = decoded.autoload
+    if type(decoded.autoload)=="string" and Configs.list[decoded.autoload] then
+        Configs.autoload=decoded.autoload
     end
 end
 
 local function configsSave()
-    local payload = { version = 1, autoload = Configs.autoload, configs = Configs.list }
-    local ok, encoded = pcall(function() return game:GetService("HttpService"):JSONEncode(payload) end)
-    if ok and encoded then pcall(writefile, CONFIGS_FILE, encoded) end
+    local payload={version=1,autoload=Configs.autoload,configs=Configs.list}
+    local ok,encoded=pcall(function() return game:GetService("HttpService"):JSONEncode(payload) end)
+    if ok and encoded then pcall(writefile,CONFIGS_FILE,encoded) end
 end
 
 local function configsSaveCurrent(name)
-    name = configSanitize(name)
-    if name == "" then return false end
-    local ownedCopy = {}
+    name=configSanitize(name)
+    if name=="" then return false end
+    local ownedCopy={}
     if ProfileData and ProfileData.Weapons and ProfileData.Weapons.Owned then
-        for k, v in pairs(ProfileData.Weapons.Owned) do
-            if v ~= nil then ownedCopy[k] = 1 end
-        end
+        for k,v in pairs(ProfileData.Weapons.Owned) do if v~=nil then ownedCopy[k]=1 end end
     end
-    local old = Configs.list[name]
-    Configs.list[name] = { owned = ownedCopy, created = old and old.created or os.time(), updated = os.time() }
+    local old=Configs.list[name]
+    Configs.list[name]={owned=ownedCopy,created=old and old.created or os.time(),updated=os.time()}
     configsSave()
     return true
 end
 
 local function configsApply(name)
-    local cfg = Configs.list[name]
+    local cfg=Configs.list[name]
     if not cfg or not ProfileData or not ProfileData.Weapons or not ProfileData.Weapons.Owned then return false end
-    local owned = ProfileData.Weapons.Owned
-    for k in pairs(owned) do owned[k] = nil end
-    for k, v in pairs(cfg.owned) do if v ~= nil then owned[k] = 1 end end
+    local owned=ProfileData.Weapons.Owned
+    for k in pairs(owned) do owned[k]=nil end
+    for k,v in pairs(cfg.owned) do if v~=nil then owned[k]=1 end end
     pushInventory()
     return true
 end
 
 configsLoad()
-if Configs.autoload ~= "" and Configs.list[Configs.autoload] then
-    pcall(configsApply, Configs.autoload)
-end
+if Configs.autoload~="" and Configs.list[Configs.autoload] then pcall(configsApply,Configs.autoload) end
+
+-- === STARTUP BACKGROUND UPDATER WARMUP ===
+task.spawn(function()
+    task.wait(1.5)
+    pcall(findUpdater)
+end)
 
 --=========================================================
--- UI (StaticChanger - Wide, Tabs, Clean)
+-- UI (StaticChanger - Wide, Tabs, 3D Previews, Fast Toggle)
 --=========================================================
 do
-    local UIS = game:GetService("UserInputService")
-    local TS = game:GetService("TweenService")
-    local holder = (gethui and gethui()) or (LocalPlayer and LocalPlayer:WaitForChild("PlayerGui"))
+    local UIS=game:GetService("UserInputService")
+    local TS=game:GetService("TweenService")
+    local holder=(gethui and gethui()) or (LocalPlayer and LocalPlayer:WaitForChild("PlayerGui"))
     if not holder then return end
 
-    local F_TITLE = Enum.Font.FredokaOne
-    local F_BODY = Enum.Font.Nunito
-    local F_MONO = Enum.Font.RobotoMono
+    local F_TITLE=Enum.Font.FredokaOne
+    local F_BODY=Enum.Font.Nunito
+    local F_MONO=Enum.Font.RobotoMono
 
-    local C = {
-        card = Color3.fromRGB(14,14,16),
-        card2 = Color3.fromRGB(26,26,30),
-        line = Color3.fromRGB(48,48,56),
-        ink = Color3.fromRGB(248,248,250),
-        ink2 = Color3.fromRGB(145,145,160),
-        accent = Color3.fromRGB(248,248,250),
-        white = Color3.fromRGB(20,20,24),
-        red = Color3.fromRGB(200,70,70),
-        redBg = Color3.fromRGB(55,22,22),
-        good = Color3.fromRGB(95,195,110),
+    local C={
+        card=Color3.fromRGB(14,14,16),card2=Color3.fromRGB(26,26,30),line=Color3.fromRGB(48,48,56),
+        ink=Color3.fromRGB(248,248,250),ink2=Color3.fromRGB(145,145,160),
+        accent=Color3.fromRGB(248,248,250),white=Color3.fromRGB(20,20,24),
+        red=Color3.fromRGB(200,70,70),redBg=Color3.fromRGB(55,22,22),good=Color3.fromRGB(95,195,110),
     }
 
-    local function mk(class, props, parent)
-        local o = Instance.new(class)
+    local function mk(class,props,parent)
+        local o=Instance.new(class)
         for k,v in pairs(props or {}) do if k~="Parent" then pcall(function() o[k]=v end) end end
-        if parent then o.Parent = parent end
+        if parent then o.Parent=parent end
         return o
     end
-    local function corner(o, r) if o then local c=Instance.new("UICorner") c.CornerRadius=UDim.new(0,r or 8) c.Parent=o end end
-    local function stroke(o, col, th) if o then local s=Instance.new("UIStroke") s.Color=col s.Thickness=th or 1 s.ApplyStrokeMode=Enum.ApplyStrokeMode.Border s.Parent=o return s end end
-    local function btn(props, parent) props.AutoButtonColor=false props.Text="" return mk("TextButton", props, parent) end
+    local function corner(o,r) if o then local c=Instance.new("UICorner") c.CornerRadius=UDim.new(0,r or 8) c.Parent=o end end
+    local function stroke(o,col,th) if o then local s=Instance.new("UIStroke") s.Color=col s.Thickness=th or 1 s.ApplyStrokeMode=Enum.ApplyStrokeMode.Border s.Parent=o return s end end
+    local function btn(props,parent) props.AutoButtonColor=false props.Text="" return mk("TextButton",props,parent) end
 
-    local gui = mk("ScreenGui", {Name="StaticChanger", ResetOnSpawn=false, IgnoreGuiInset=true, DisplayOrder=999, ZIndexBehavior=Enum.ZIndexBehavior.Sibling}, holder)
+    local gui=mk("ScreenGui",{Name="StaticChanger",ResetOnSpawn=false,IgnoreGuiInset=true,DisplayOrder=999,ZIndexBehavior=Enum.ZIndexBehavior.Sibling},holder)
 
     local function clampTo(obj)
-        local cam = workspace.CurrentCamera
+        local cam=workspace.CurrentCamera
         if not cam or not obj then return end
-        local vp = cam.ViewportSize; local a = obj.AbsoluteSize; local ap = obj.AbsolutePosition
-        local tx = math.clamp(ap.X, 6, math.max(6, vp.X - a.X - 6))
-        local ty = math.clamp(ap.Y, 6, math.max(6, vp.Y - a.Y - 6))
-        obj.Position = UDim2.fromOffset(tx + a.X/2, ty + a.Y/2)
+        local vp=cam.ViewportSize local a=obj.AbsoluteSize local ap=obj.AbsolutePosition
+        local tx=math.clamp(ap.X,6,math.max(6,vp.X-a.X-6))
+        local ty=math.clamp(ap.Y,6,math.max(6,vp.Y-a.Y-6))
+        obj.Position=UDim2.fromOffset(tx+a.X/2,ty+a.Y/2)
     end
 
-    local function draggable(area, target, onTap, doClamp)
+    local function draggable(area,target,onTap,doClamp)
         if not area or not target then return end
-        local dragging, moved, startPos, startP
+        local dragging,moved,startPos,startP
         area.InputBegan:Connect(function(i)
-            if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
-                dragging = true; moved = false; startPos = i.Position; startP = target.Position
+            if i.UserInputType==Enum.UserInputType.MouseButton1 or i.UserInputType==Enum.UserInputType.Touch then
+                dragging=true moved=false startPos=i.Position startP=target.Position
             end
         end)
         UIS.InputChanged:Connect(function(i)
             if not dragging then return end
-            if i.UserInputType ~= Enum.UserInputType.MouseMovement and i.UserInputType ~= Enum.UserInputType.Touch then return end
-            local d = i.Position - startPos
-            if not moved and d.Magnitude > 12 then moved = true end
+            if i.UserInputType~=Enum.UserInputType.MouseMovement and i.UserInputType~=Enum.UserInputType.Touch then return end
+            local d=i.Position-startPos
+            if not moved and d.Magnitude>12 then moved=true end
             if moved then
-                target.Position = UDim2.new(startP.X.Scale, startP.X.Offset + d.X, startP.Y.Scale, startP.Y.Offset + d.Y)
+                target.Position=UDim2.new(startP.X.Scale,startP.X.Offset+d.X,startP.Y.Scale,startP.Y.Offset+d.Y)
                 if doClamp then clampTo(target) end
             end
         end)
         UIS.InputEnded:Connect(function(i)
             if not dragging then return end
-            if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
-                dragging = false
+            if i.UserInputType==Enum.UserInputType.MouseButton1 or i.UserInputType==Enum.UserInputType.Touch then
+                dragging=false
                 if not moved and onTap then onTap() end
             end
         end)
     end
 
-    -- === FLOATING OPEN BUTTON (1.5x, no stroke, no pulse, simple geometric logo) ===
-    local floatBtn = btn({
-        Size = UDim2.fromOffset(84, 84),
-        AnchorPoint = Vector2.new(0.5, 0.5),
-        Position = UDim2.new(1, -54, 0.5, 0),
-        BackgroundColor3 = C.accent,
-        ZIndex = 10
-    }, gui)
-    corner(floatBtn, 22)
-    local fGrad = Instance.new("UIGradient")
-    fGrad.Rotation = 90
-    fGrad.Color = ColorSequence.new({
-        ColorSequenceKeypoint.new(0, Color3.fromRGB(255,255,255)),
-        ColorSequenceKeypoint.new(1, Color3.fromRGB(220,220,228)),
+    -- === FLOATING OPEN BUTTON (84x84, no stroke, no pulse, geometric diamond logo) ===
+    local floatBtn=btn({
+        Size=UDim2.fromOffset(84,84),AnchorPoint=Vector2.new(0.5,0.5),
+        Position=UDim2.new(1,-54,0.5,0),BackgroundColor3=C.accent,ZIndex=10
+    },gui)
+    corner(floatBtn,22)
+    local fGrad=Instance.new("UIGradient") fGrad.Rotation=90
+    fGrad.Color=ColorSequence.new({
+        ColorSequenceKeypoint.new(0,Color3.fromRGB(255,255,255)),
+        ColorSequenceKeypoint.new(1,Color3.fromRGB(220,220,228)),
     })
-    fGrad.Parent = floatBtn
+    fGrad.Parent=floatBtn
+    local logoOuter=mk("Frame",{Size=UDim2.fromOffset(30,30),AnchorPoint=Vector2.new(0.5,0.5),Position=UDim2.fromScale(0.5,0.5),BackgroundColor3=C.white,BorderSizePixel=0,Rotation=45},floatBtn)
+    corner(logoOuter,7)
+    local logoInner=mk("Frame",{Size=UDim2.fromOffset(13,13),AnchorPoint=Vector2.new(0.5,0.5),Position=UDim2.fromScale(0.5,0.5),BackgroundColor3=C.accent,BorderSizePixel=0,Rotation=45},logoOuter)
+    corner(logoInner,3)
 
-    local logoOuter = mk("Frame", {
-        Size = UDim2.fromOffset(30, 30),
-        AnchorPoint = Vector2.new(0.5, 0.5),
-        Position = UDim2.fromScale(0.5, 0.5),
-        BackgroundColor3 = C.white,
-        BorderSizePixel = 0,
-        Rotation = 45
-    }, floatBtn)
-    corner(logoOuter, 7)
-    local logoInner = mk("Frame", {
-        Size = UDim2.fromOffset(13, 13),
-        AnchorPoint = Vector2.new(0.5, 0.5),
-        Position = UDim2.fromScale(0.5, 0.5),
-        BackgroundColor3 = C.accent,
-        BorderSizePixel = 0,
-        Rotation = 45
-    }, logoOuter)
-    corner(logoInner, 3)
-
-    -- === MAIN WINDOW (920x540, wide) ===
-    local WIN_W, WIN_H = 920, 540
-    local win = mk("Frame", {
-        Size = UDim2.fromOffset(WIN_W, WIN_H),
-        AnchorPoint = Vector2.new(0.5, 0.5),
-        Position = UDim2.fromScale(0.5, 0.5),
-        BackgroundTransparency = 1,
-        Visible = false
-    }, gui)
-    local winScale = Instance.new("UIScale") winScale.Parent = win
-    local card = mk("CanvasGroup", {
-        Size = UDim2.fromScale(1,1),
-        BackgroundColor3 = C.card,
-        BorderSizePixel = 0,
-        ZIndex = 1,
-        ClipsDescendants = true,
-        GroupTransparency = 1
-    }, win)
-    corner(card, 22); stroke(card, C.line, 1)
-    local pop = Instance.new("UIScale") pop.Parent = card
+    -- === MAIN WINDOW ===
+    local WIN_W,WIN_H=920,540
+    local win=mk("Frame",{Size=UDim2.fromOffset(WIN_W,WIN_H),AnchorPoint=Vector2.new(0.5,0.5),Position=UDim2.fromScale(0.5,0.5),BackgroundTransparency=1,Visible=false},gui)
+    local winScale=Instance.new("UIScale") winScale.Parent=win
+    local card=mk("CanvasGroup",{Size=UDim2.fromScale(1,1),BackgroundColor3=C.card,BorderSizePixel=0,ZIndex=1,ClipsDescendants=true,GroupTransparency=1},win)
+    corner(card,22) stroke(card,C.line,1)
+    local pop=Instance.new("UIScale") pop.Parent=card
 
     local function fitWin()
-        local cam = workspace.CurrentCamera
-        local vp = cam and cam.ViewportSize or Vector2.new(1280,720)
-        winScale.Scale = math.clamp(math.min((vp.X - 30)/WIN_W, (vp.Y - 30)/WIN_H), 0.5, 1)
+        local cam=workspace.CurrentCamera
+        local vp=cam and cam.ViewportSize or Vector2.new(1280,720)
+        winScale.Scale=math.clamp(math.min((vp.X-30)/WIN_W,(vp.Y-30)/WIN_H),0.5,1)
     end
     fitWin()
 
-    local bar = btn({Size=UDim2.new(1,0,0,52), BackgroundTransparency=1, ZIndex=2}, card)
-    mk("TextLabel", {
-        Size=UDim2.fromOffset(260,22), Position=UDim2.fromOffset(20,15),
-        BackgroundTransparency=1, Font=F_TITLE, TextSize=20, TextColor3=C.ink,
-        TextXAlignment=Enum.TextXAlignment.Left, Text="StaticChanger"
-    }, bar)
-
-    local closeBtn = btn({Size=UDim2.fromOffset(32,32), Position=UDim2.new(1,-46,0,10), BackgroundColor3=C.card2}, bar)
+    local bar=btn({Size=UDim2.new(1,0,0,52),BackgroundTransparency=1,ZIndex=2},card)
+    mk("TextLabel",{Size=UDim2.fromOffset(260,22),Position=UDim2.fromOffset(20,15),BackgroundTransparency=1,Font=F_TITLE,TextSize=20,TextColor3=C.ink,TextXAlignment=Enum.TextXAlignment.Left,Text="StaticChanger"},bar)
+    local closeBtn=btn({Size=UDim2.fromOffset(32,32),Position=UDim2.new(1,-46,0,10),BackgroundColor3=C.card2},bar)
     corner(closeBtn,16)
-    mk("Frame",{Size=UDim2.fromOffset(11,1.8), Position=UDim2.fromOffset(10.5,15), BackgroundColor3=C.ink, BorderSizePixel=0, Rotation=45}, closeBtn)
-    mk("Frame",{Size=UDim2.fromOffset(11,1.8), Position=UDim2.fromOffset(10.5,15), BackgroundColor3=C.ink, BorderSizePixel=0, Rotation=-45}, closeBtn)
+    mk("Frame",{Size=UDim2.fromOffset(11,1.8),Position=UDim2.fromOffset(10.5,15),BackgroundColor3=C.ink,BorderSizePixel=0,Rotation=45},closeBtn)
+    mk("Frame",{Size=UDim2.fromOffset(11,1.8),Position=UDim2.fromOffset(10.5,15),BackgroundColor3=C.ink,BorderSizePixel=0,Rotation=-45},closeBtn)
 
-    local tabRow = mk("Frame", {Size=UDim2.new(1,-40,0,36), Position=UDim2.fromOffset(20,56), BackgroundTransparency=1}, card)
-    local tabManage = btn({Size=UDim2.new(0.5,-4,1,0), BackgroundColor3=C.accent}, tabRow)
-    corner(tabManage, 9)
-    mk("TextLabel", {Size=UDim2.fromScale(1,1), BackgroundTransparency=1, Font=Enum.Font.GothamBold, TextSize=13, TextColor3=C.white, Text="Manage Skins"}, tabManage)
+    local tabRow=mk("Frame",{Size=UDim2.new(1,-40,0,36),Position=UDim2.fromOffset(20,56),BackgroundTransparency=1},card)
+    local tabManage=btn({Size=UDim2.new(0.5,-4,1,0),BackgroundColor3=C.accent},tabRow)
+    corner(tabManage,9)
+    mk("TextLabel",{Size=UDim2.fromScale(1,1),BackgroundTransparency=1,Font=Enum.Font.GothamBold,TextSize=13,TextColor3=C.white,Text="Manage Skins"},tabManage)
+    local tabConfigs=btn({Size=UDim2.new(0.5,-4,1,0),Position=UDim2.new(0.5,4,0,0),BackgroundColor3=C.card2},tabRow)
+    corner(tabConfigs,9) stroke(tabConfigs,C.line,1)
+    mk("TextLabel",{Size=UDim2.fromScale(1,1),BackgroundTransparency=1,Font=Enum.Font.GothamBold,TextSize=13,TextColor3=C.ink,Text="Configs"},tabConfigs)
 
-    local tabConfigs = btn({Size=UDim2.new(0.5,-4,1,0), Position=UDim2.new(0.5,4,0,0), BackgroundColor3=C.card2}, tabRow)
-    corner(tabConfigs, 9); stroke(tabConfigs, C.line, 1)
-    mk("TextLabel", {Size=UDim2.fromScale(1,1), BackgroundTransparency=1, Font=Enum.Font.GothamBold, TextSize=13, TextColor3=C.ink, Text="Configs"}, tabConfigs)
-
-    local managePanel = mk("Frame", {Size=UDim2.new(1,-40,1,-154), Position=UDim2.fromOffset(20,100), BackgroundTransparency=1}, card)
-    local configsPanel = mk("Frame", {Size=UDim2.new(1,-40,1,-154), Position=UDim2.fromOffset(20,100), BackgroundTransparency=1, Visible=false}, card)
+    local managePanel=mk("Frame",{Size=UDim2.new(1,-40,1,-154),Position=UDim2.fromOffset(20,100),BackgroundTransparency=1},card)
+    local configsPanel=mk("Frame",{Size=UDim2.new(1,-40,1,-154),Position=UDim2.fromOffset(20,100),BackgroundTransparency=1,Visible=false},card)
 
     -- === MANAGE SKINS PANEL ===
-    local searchBox = mk("Frame", {Size=UDim2.new(1,-280,0,34), Position=UDim2.fromOffset(0,0), BackgroundColor3=C.card2, BorderSizePixel=0}, managePanel)
-    corner(searchBox, 9); stroke(searchBox, C.line, 1)
-    local searchInput = mk("TextBox", {
-        Size=UDim2.new(1,-16,1,0), Position=UDim2.fromOffset(10,0),
-        BackgroundTransparency=1, Font=F_BODY, TextSize=13, TextColor3=C.ink,
-        PlaceholderText="Search skins...", PlaceholderColor3=C.ink2,
-        Text="", ClearTextOnFocus=false, TextXAlignment=Enum.TextXAlignment.Left
-    }, searchBox)
+    local searchBox=mk("Frame",{Size=UDim2.new(1,-280,0,34),Position=UDim2.fromOffset(0,0),BackgroundColor3=C.card2,BorderSizePixel=0},managePanel)
+    corner(searchBox,9) stroke(searchBox,C.line,1)
+    local searchInput=mk("TextBox",{
+        Size=UDim2.new(1,-16,1,0),Position=UDim2.fromOffset(10,0),BackgroundTransparency=1,
+        Font=F_BODY,TextSize=13,TextColor3=C.ink,PlaceholderText="Search name / rarity / chroma...",
+        PlaceholderColor3=C.ink2,Text="",ClearTextOnFocus=false,TextXAlignment=Enum.TextXAlignment.Left
+    },searchBox)
 
-    local enableAllBtn = btn({Size=UDim2.fromOffset(130,34), Position=UDim2.new(1,-270,0,0), BackgroundColor3=C.accent}, managePanel)
-    corner(enableAllBtn, 9)
-    mk("TextLabel", {Size=UDim2.fromScale(1,1), BackgroundTransparency=1, Font=Enum.Font.GothamBold, TextSize=12, TextColor3=C.white, Text="Enable all"}, enableAllBtn)
+    local enableAllBtn=btn({Size=UDim2.fromOffset(130,34),Position=UDim2.new(1,-270,0,0),BackgroundColor3=C.accent},managePanel)
+    corner(enableAllBtn,9)
+    mk("TextLabel",{Size=UDim2.fromScale(1,1),BackgroundTransparency=1,Font=Enum.Font.GothamBold,TextSize=12,TextColor3=C.white,Text="Enable all"},enableAllBtn)
 
-    local removeAllBtn = btn({Size=UDim2.fromOffset(130,34), Position=UDim2.new(1,-134,0,0), BackgroundColor3=C.card2}, managePanel)
-    corner(removeAllBtn, 9); stroke(removeAllBtn, C.line, 1)
-    mk("TextLabel", {Size=UDim2.fromScale(1,1), BackgroundTransparency=1, Font=Enum.Font.GothamBold, TextSize=12, TextColor3=C.ink, Text="Remove all"}, removeAllBtn)
+    local removeAllBtn=btn({Size=UDim2.fromOffset(130,34),Position=UDim2.new(1,-134,0,0),BackgroundColor3=C.card2},managePanel)
+    corner(removeAllBtn,9) stroke(removeAllBtn,C.line,1)
+    mk("TextLabel",{Size=UDim2.fromScale(1,1),BackgroundTransparency=1,Font=Enum.Font.GothamBold,TextSize=12,TextColor3=C.ink,Text="Remove all"},removeAllBtn)
 
-    local listFrame = mk("ScrollingFrame", {
-        Size = UDim2.new(1,0,1,-126),
-        Position = UDim2.fromOffset(0,44),
-        BackgroundTransparency = 1,
-        BorderSizePixel = 0,
-        CanvasSize = UDim2.new(0,0,0,0),
-        AutomaticCanvasSize = Enum.AutomaticSize.Y,
-        ScrollBarThickness = 4,
-        ScrollBarImageColor3 = C.ink2,
-        ClipsDescendants = true
-    }, managePanel)
-    local listPad = Instance.new("UIPadding")
-    listPad.PaddingLeft = UDim.new(0, 4)
-    listPad.PaddingRight = UDim.new(0, 6)
-    listPad.PaddingTop = UDim.new(0, 4)
-    listPad.PaddingBottom = UDim.new(0, 4)
-    listPad.Parent = listFrame
-    local listLayout = Instance.new("UIListLayout")
-    listLayout.Padding = UDim.new(0, 6)
-    listLayout.SortOrder = Enum.SortOrder.LayoutOrder
-    listLayout.Parent = listFrame
+    local listFrame=mk("ScrollingFrame",{
+        Size=UDim2.new(1,0,1,-126),Position=UDim2.fromOffset(0,44),BackgroundTransparency=1,
+        BorderSizePixel=0,CanvasSize=UDim2.new(0,0,0,0),AutomaticCanvasSize=Enum.AutomaticSize.Y,
+        ScrollBarThickness=4,ScrollBarImageColor3=C.ink2,ClipsDescendants=true
+    },managePanel)
+    local listPad=Instance.new("UIPadding")
+    listPad.PaddingLeft=UDim.new(0,4) listPad.PaddingRight=UDim.new(0,6)
+    listPad.PaddingTop=UDim.new(0,4) listPad.PaddingBottom=UDim.new(0,4)
+    listPad.Parent=listFrame
+    local listLayout=Instance.new("UIListLayout")
+    listLayout.Padding=UDim.new(0,6) listLayout.SortOrder=Enum.SortOrder.LayoutOrder listLayout.Parent=listFrame
 
-    local pageFrame = mk("Frame", {Size=UDim2.new(1,0,0,30), Position=UDim2.new(0,0,1,-32), BackgroundTransparency=1}, managePanel)
-    local prevBtn = btn({Size=UDim2.fromOffset(80,30), BackgroundColor3=C.card2}, pageFrame)
-    corner(prevBtn, 8)
-    mk("TextLabel", {Size=UDim2.fromScale(1,1), BackgroundTransparency=1, Font=Enum.Font.GothamBold, TextSize=11, TextColor3=C.ink, Text="← Prev"}, prevBtn)
-    local pageLbl = mk("TextLabel", {Size=UDim2.new(1,-180,1,0), Position=UDim2.fromOffset(90,0), BackgroundTransparency=1, Font=F_MONO, TextSize=11, TextColor3=C.ink2, Text="1 / 1"}, pageFrame)
-    local nextBtn = btn({Size=UDim2.fromOffset(80,30), Position=UDim2.new(1,-80,0,0), BackgroundColor3=C.card2}, pageFrame)
-    corner(nextBtn, 8)
-    mk("TextLabel", {Size=UDim2.fromScale(1,1), BackgroundTransparency=1, Font=Enum.Font.GothamBold, TextSize=11, TextColor3=C.ink, Text="Next →"}, nextBtn)
+    local pageFrame=mk("Frame",{Size=UDim2.new(1,0,0,30),Position=UDim2.new(0,0,1,-32),BackgroundTransparency=1},managePanel)
+    local prevBtn=btn({Size=UDim2.fromOffset(80,30),BackgroundColor3=C.card2},pageFrame)
+    corner(prevBtn,8)
+    mk("TextLabel",{Size=UDim2.fromScale(1,1),BackgroundTransparency=1,Font=Enum.Font.GothamBold,TextSize=11,TextColor3=C.ink,Text="← Prev"},prevBtn)
+    local pageLbl=mk("TextLabel",{Size=UDim2.new(1,-180,1,0),Position=UDim2.fromOffset(90,0),BackgroundTransparency=1,Font=F_MONO,TextSize=11,TextColor3=C.ink2,Text="1 / 1"},pageFrame)
+    local nextBtn=btn({Size=UDim2.fromOffset(80,30),Position=UDim2.new(1,-80,0,0),BackgroundColor3=C.card2},pageFrame)
+    corner(nextBtn,8)
+    mk("TextLabel",{Size=UDim2.fromScale(1,1),BackgroundTransparency=1,Font=Enum.Font.GothamBold,TextSize=11,TextColor3=C.ink,Text="Next →"},nextBtn)
 
-    local PAGE_SIZE = 30
-    local allSkins = {}
-    local filteredSkins = {}
-    local currentPage = 1
+    local PAGE_SIZE=24
+    local allSkins={}
+    local filteredSkins={}
+    local currentPage=1
 
-    local rarityColors = {
-        Common = Color3.fromRGB(160,160,170),
-        Uncommon = Color3.fromRGB(100,200,115),
-        Rare = Color3.fromRGB(80,150,230),
-        Legendary = Color3.fromRGB(240,180,60),
-        Godly = Color3.fromRGB(230,80,80),
-        Ancient = Color3.fromRGB(200,120,240),
-        Unique = Color3.fromRGB(255,100,180),
+    local rarityColors={
+        Common=Color3.fromRGB(160,160,170),Uncommon=Color3.fromRGB(100,200,115),
+        Rare=Color3.fromRGB(80,150,230),Legendary=Color3.fromRGB(240,180,60),
+        Godly=Color3.fromRGB(230,80,80),Ancient=Color3.fromRGB(200,120,240),
+        Unique=Color3.fromRGB(255,100,180),Chroma=Color3.fromRGB(220,120,255),
     }
 
+    -- 3D ViewportFrame preview (looks like inventory icon, not raw UV texture)
+    local function makePreview(parent,d)
+        local vpf=mk("ViewportFrame",{
+            Size=UDim2.fromScale(1,1),BackgroundTransparency=1,
+            Ambient=Color3.fromRGB(200,200,200),LightColor=Color3.fromRGB(255,255,255),
+            LightDirection=Vector3.new(-1,-1,-1)
+        },parent)
+        local part
+        if d and d.meshid and trim(d.meshid)~="" then
+            local id=assetId(d.meshid)
+            local url=id and ("rbxassetid://"..id)
+            local tpl=url and peekTemplate(url) or nil
+            if tpl then
+                part=tpl:Clone()
+                pcall(function()
+                    part.MeshId=d.meshid
+                    part.TextureID=d.textureid or ""
+                end)
+            elseif d.kind=="meshpart" then
+                part=Instance.new("MeshPart")
+                pcall(function()
+                    part.MeshId=d.meshid
+                    part.TextureID=d.textureid or ""
+                end)
+                part.Size=d.partSize or Vector3.new(2,2,2)
+            else
+                part=Instance.new("Part")
+                part.Size=d.partSize or Vector3.new(2,2,2)
+                local sm=Instance.new("SpecialMesh")
+                sm.MeshType=Enum.MeshType.FileMesh
+                sm.MeshId=d.meshid
+                sm.TextureId=d.textureid or ""
+                sm.Scale=d.scale or Vector3.one
+                sm.Parent=part
+            end
+        else
+            part=Instance.new("Part")
+            part.Size=Vector3.new(1.5,1.5,1.5)
+            part.Color=Color3.fromRGB(70,70,80)
+        end
+        part.Anchored=true part.CanCollide=false
+        pcall(function() part.CastShadow=false end)
+        part.Parent=vpf
+        local size=part.Size
+        local maxDim=math.max(size.X,size.Y,size.Z)
+        if maxDim<=0 or maxDim~=maxDim then maxDim=2 end
+        part.CFrame=CFrame.new(0,0,0)*CFrame.Angles(math.rad(-25),math.rad(35),math.rad(10))
+        local dist=maxDim*1.5
+        local cam=Instance.new("Camera")
+        cam.FieldOfView=35
+        cam.CFrame=CFrame.lookAt(Vector3.new(dist,dist*0.5,dist*0.9),Vector3.new(0,0,0))
+        cam.Parent=vpf
+        vpf.CurrentCamera=cam
+    end
+
+    local function setRowOwned(rd,owned)
+        rd.owned=owned
+        rd.row.BackgroundColor3=owned and Color3.fromRGB(26,46,30) or C.card2
+        if rd.stroke then
+            rd.stroke.Color=owned and Color3.fromRGB(80,150,95) or C.line
+            rd.stroke.Thickness=owned and 1.5 or 1
+        end
+        rd.indicator.BackgroundColor3=owned and C.good or Color3.fromRGB(55,55,64)
+        if owned then
+            if not rd.check then
+                rd.check=mk("TextLabel",{Size=UDim2.fromScale(1,1),BackgroundTransparency=1,Font=Enum.Font.GothamBold,TextSize=14,TextColor3=C.white,Text="✓"},rd.indicator)
+            else
+                rd.check.Visible=true
+            end
+        else
+            if rd.check then rd.check.Visible=false end
+        end
+    end
+
     local function rebuildAll()
-        allSkins = {}
+        allSkins={}
         if not Sync or not Sync.Weapons or not ProfileData or not ProfileData.Weapons or not ProfileData.Weapons.Owned then return end
-        for key, itemData in pairs(Sync.Weapons) do
-            if type(itemData) == "table" then
-                local blocked = isBlocked(key, data[key] or {Meta={ItemName=itemData.ItemName or itemData.Name or key}})
+        for key,itemData in pairs(Sync.Weapons) do
+            if type(itemData)=="table" then
+                local rawData=data[key]
+                local meta=type(rawData)=="table" and rawData.Meta or nil
+                local blocked=isBlocked(key,rawData or {Meta={ItemName=itemData.ItemName or itemData.Name or key}})
                 if not blocked then
-                    local d = getWeaponData(key) or getWeaponData(itemData.ItemName) or getWeaponData(itemData.Name)
+                    local d=getWeaponData(key) or getWeaponData(itemData.ItemName) or getWeaponData(itemData.Name)
                     if d then
-                        local isChroma = d.chroma or tostring(itemData.ItemName or itemData.Name or key):lower():find("chroma") ~= nil
-                        table.insert(allSkins, {
-                            key = key,
-                            name = itemData.ItemName or itemData.Name or key,
-                            rarity = itemData.Rarity or "Common",
-                            chroma = isChroma,
-                            texture = d.textureid or "",
+                        local rarity=itemData.Rarity or (meta and (meta.Rarity or meta.Rarety)) or (type(rawData)=="table" and rawData.Rarity) or "Common"
+                        if type(rarity)~="string" then rarity="Common" end
+                        local isChroma=(d.chroma) or (meta and meta.Chroma) or tostring(itemData.ItemName or itemData.Name or key):lower():find("chroma",1,true)~=nil
+                        table.insert(allSkins,{
+                            key=key,
+                            name=itemData.ItemName or itemData.Name or key,
+                            rarity=rarity,
+                            chroma=isChroma,
+                            d=d,
                         })
                     end
                 end
             end
         end
-        table.sort(allSkins, function(a,b) return a.name:lower() < b.name:lower() end)
+        table.sort(allSkins,function(a,b) return a.name:lower()<b.name:lower() end)
     end
 
     local function applyFilter()
-        local q = (searchInput.Text or ""):lower()
-        if q == "" then filteredSkins = allSkins
+        local q=trim(searchInput.Text or ""):lower()
+        if q=="" then
+            filteredSkins=allSkins
         else
-            filteredSkins = {}
-            for _, s in ipairs(allSkins) do
-                if s.name:lower():find(q, 1, true) then table.insert(filteredSkins, s) end
+            filteredSkins={}
+            for _,s in ipairs(allSkins) do
+                local nameL=s.name:lower()
+                local rarL=tostring(s.rarity):lower()
+                local match=nameL:find(q,1,true)~=nil or rarL:find(q,1,true)~=nil
+                if not match and q=="chroma" and s.chroma then match=true end
+                if not match and s.chroma and ("chroma "..nameL.." "..rarL):find(q,1,true) then match=true end
+                if match then table.insert(filteredSkins,s) end
             end
         end
-        currentPage = 1
+        currentPage=1
     end
 
     local function renderList()
-        for _, c in ipairs(listFrame:GetChildren()) do
+        for _,c in ipairs(listFrame:GetChildren()) do
             if c:IsA("TextButton") or c:IsA("Frame") or c:IsA("TextLabel") then c:Destroy() end
         end
-        local totalPages = math.max(1, math.ceil(#filteredSkins / PAGE_SIZE))
-        currentPage = math.clamp(currentPage, 1, totalPages)
-        pageLbl.Text = ("%d / %d"):format(currentPage, totalPages)
-        local startIdx = (currentPage - 1) * PAGE_SIZE + 1
-        local endIdx = math.min(startIdx + PAGE_SIZE - 1, #filteredSkins)
-        if #filteredSkins == 0 then
-            mk("TextLabel", {Size=UDim2.new(1,0,0,50), BackgroundTransparency=1, Font=F_BODY, TextSize=13, TextColor3=C.ink2, Text="No skins found"}, listFrame)
+        local totalPages=math.max(1,math.ceil(#filteredSkins/PAGE_SIZE))
+        currentPage=math.clamp(currentPage,1,totalPages)
+        pageLbl.Text=("%d / %d"):format(currentPage,totalPages)
+        local startIdx=(currentPage-1)*PAGE_SIZE+1
+        local endIdx=math.min(startIdx+PAGE_SIZE-1,#filteredSkins)
+        if #filteredSkins==0 then
+            mk("TextLabel",{Size=UDim2.new(1,0,0,50),BackgroundTransparency=1,Font=F_BODY,TextSize=13,TextColor3=C.ink2,Text="No skins found"},listFrame)
             return
         end
-        local ownedTbl = ProfileData and ProfileData.Weapons and ProfileData.Weapons.Owned
+        local ownedTbl=ProfileData and ProfileData.Weapons and ProfileData.Weapons.Owned
         if not ownedTbl then return end
-        for i = startIdx, endIdx do
-            local s = filteredSkins[i]
-            local owned = ownedTbl[s.key] ~= nil
-            local row = btn({
-                Size = UDim2.new(1,-6,0,46),
-                BackgroundColor3 = owned and Color3.fromRGB(26,46,30) or C.card2,
-                LayoutOrder = i,
-                ClipsDescendants = false
-            }, listFrame)
-            corner(row, 10)
-            if owned then stroke(row, Color3.fromRGB(80,150,95), 1.5) end
+        for i=startIdx,endIdx do
+            local s=filteredSkins[i]
+            local owned=ownedTbl[s.key]~=nil
+            local row=btn({
+                Size=UDim2.new(1,-6,0,46),
+                BackgroundColor3=owned and Color3.fromRGB(26,46,30) or C.card2,
+                LayoutOrder=i,ClipsDescendants=false
+            },listFrame)
+            corner(row,10)
+            local rowStroke=stroke(row,owned and Color3.fromRGB(80,150,95) or C.line,owned and 1.5 or 1)
 
-            local texFrame = mk("Frame", {
-                Size = UDim2.fromOffset(36,36), Position = UDim2.fromOffset(8,5),
-                BackgroundColor3 = C.card, BorderSizePixel = 0
-            }, row)
-            corner(texFrame, 6)
-            if s.texture ~= "" then
-                local id = assetId(s.texture)
-                if id then
-                    mk("ImageLabel", {
-                        Size = UDim2.fromScale(0.85,0.85), Position = UDim2.fromScale(0.075,0.075),
-                        BackgroundTransparency = 1, Image = "rbxassetid://"..id, ScaleType = Enum.ScaleType.Fit
-                    }, texFrame)
-                end
-            else
-                mk("TextLabel", {Size=UDim2.fromScale(1,1), BackgroundTransparency=1, Font=F_MONO, TextSize=12, TextColor3=C.ink2, Text="?"}, texFrame)
-            end
+            local texFrame=mk("Frame",{Size=UDim2.fromOffset(36,36),Position=UDim2.fromOffset(8,5),BackgroundColor3=C.card,BorderSizePixel=0},row)
+            corner(texFrame,6)
+            makePreview(texFrame,s.d)
 
-            mk("TextLabel", {
-                Size = UDim2.new(1,-260,0,20), Position = UDim2.fromOffset(52,4),
-                BackgroundTransparency = 1, Font=F_BODY, TextSize=13, TextColor3=C.ink,
-                TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, Text = s.name
-            }, row)
+            mk("TextLabel",{
+                Size=UDim2.new(1,-260,0,20),Position=UDim2.fromOffset(52,4),BackgroundTransparency=1,
+                Font=F_BODY,TextSize=13,TextColor3=C.ink,TextXAlignment=Enum.TextXAlignment.Left,
+                TextTruncate=Enum.TextTruncate.AtEnd,Text=s.name
+            },row)
 
-            local rarCol = rarityColors[s.rarity] or rarityColors.Common
-            mk("TextLabel", {
-                Size = UDim2.fromOffset(100,14), Position = UDim2.fromOffset(52,24),
-                BackgroundTransparency = 1, Font=F_MONO, TextSize=10, TextColor3=rarCol,
-                TextXAlignment = Enum.TextXAlignment.Left, Text = s.rarity
-            }, row)
+            local rarCol=rarityColors[s.rarity] or rarityColors.Common
+            mk("TextLabel",{
+                Size=UDim2.fromOffset(100,14),Position=UDim2.fromOffset(52,24),BackgroundTransparency=1,
+                Font=F_MONO,TextSize=10,TextColor3=rarCol,TextXAlignment=Enum.TextXAlignment.Left,
+                Text=s.rarity
+            },row)
 
             if s.chroma then
-                local cb = mk("Frame", {
-                    Size = UDim2.fromOffset(54,16), Position = UDim2.new(1,-130,0.5,-8),
-                    BackgroundColor3 = Color3.fromRGB(110,55,170), BorderSizePixel = 0
-                }, row)
-                corner(cb, 4)
-                mk("TextLabel", {Size=UDim2.fromScale(1,1), BackgroundTransparency=1, Font=Enum.Font.GothamBold, TextSize=9, TextColor3=C.ink, Text="CHROMA"}, cb)
+                local cb=mk("Frame",{Size=UDim2.fromOffset(54,16),Position=UDim2.new(1,-130,0.5,-8),BackgroundColor3=Color3.fromRGB(110,55,170),BorderSizePixel=0},row)
+                corner(cb,4)
+                mk("TextLabel",{Size=UDim2.fromScale(1,1),BackgroundTransparency=1,Font=Enum.Font.GothamBold,TextSize=9,TextColor3=C.ink,Text="CHROMA"},cb)
             end
 
-            local indicator = mk("Frame", {
-                Size = UDim2.fromOffset(24,24), Position = UDim2.new(1,-34,0.5,-12),
-                BackgroundColor3 = owned and C.good or Color3.fromRGB(55,55,64), BorderSizePixel = 0
-            }, row)
-            corner(indicator, 12)
+            local indicator=mk("Frame",{Size=UDim2.fromOffset(24,24),Position=UDim2.new(1,-34,0.5,-12),BackgroundColor3=owned and C.good or Color3.fromRGB(55,55,64),BorderSizePixel=0},row)
+            corner(indicator,12)
+            local checkLbl=nil
             if owned then
-                mk("TextLabel", {Size=UDim2.fromScale(1,1), BackgroundTransparency=1, Font=Enum.Font.GothamBold, TextSize=14, TextColor3=C.white, Text="✓"}, indicator)
+                checkLbl=mk("TextLabel",{Size=UDim2.fromScale(1,1),BackgroundTransparency=1,Font=Enum.Font.GothamBold,TextSize=14,TextColor3=C.white,Text="✓"},indicator)
             end
 
-            local skinKey = s.key
+            local rd={row=row,stroke=rowStroke,indicator=indicator,check=checkLbl,owned=owned,key=s.key}
+            local skinKey=s.key
             row.Activated:Connect(function()
-                if ownedTbl[skinKey] ~= nil then ownedTbl[skinKey] = nil else ownedTbl[skinKey] = 1 end
+                local nowOwned=ownedTbl[skinKey]==nil
+                if nowOwned then ownedTbl[skinKey]=1 else ownedTbl[skinKey]=nil end
+                setRowOwned(rd,nowOwned)
                 pushInventory()
-                renderList()
             end)
         end
     end
 
     searchInput:GetPropertyChangedSignal("Text"):Connect(function() applyFilter() renderList() end)
     enableAllBtn.Activated:Connect(function()
-        local ownedTbl = ProfileData and ProfileData.Weapons and ProfileData.Weapons.Owned
+        local ownedTbl=ProfileData and ProfileData.Weapons and ProfileData.Weapons.Owned
         if not ownedTbl then return end
-        for _, s in ipairs(filteredSkins) do ownedTbl[s.key] = 1 end
-        pushInventory(); renderList()
+        for _,s in ipairs(filteredSkins) do ownedTbl[s.key]=1 end
+        pushInventory() renderList()
     end)
     removeAllBtn.Activated:Connect(function()
-        local ownedTbl = ProfileData and ProfileData.Weapons and ProfileData.Weapons.Owned
+        local ownedTbl=ProfileData and ProfileData.Weapons and ProfileData.Weapons.Owned
         if not ownedTbl then return end
-        for _, s in ipairs(filteredSkins) do ownedTbl[s.key] = nil end
-        pushInventory(); renderList()
+        for _,s in ipairs(filteredSkins) do ownedTbl[s.key]=nil end
+        pushInventory() renderList()
     end)
-    prevBtn.Activated:Connect(function() if currentPage > 1 then currentPage = currentPage - 1; renderList() end end)
+    prevBtn.Activated:Connect(function() if currentPage>1 then currentPage=currentPage-1 renderList() end end)
     nextBtn.Activated:Connect(function()
-        local totalPages = math.max(1, math.ceil(#filteredSkins / PAGE_SIZE))
-        if currentPage < totalPages then currentPage = currentPage + 1; renderList() end
+        local totalPages=math.max(1,math.ceil(#filteredSkins/PAGE_SIZE))
+        if currentPage<totalPages then currentPage=currentPage+1 renderList() end
     end)
 
     -- === CONFIGS PANEL ===
-    local cfgNameBox = mk("Frame", {Size=UDim2.new(1,-130,0,34), Position=UDim2.fromOffset(0,0), BackgroundColor3=C.card2, BorderSizePixel=0}, configsPanel)
-    corner(cfgNameBox, 9); stroke(cfgNameBox, C.line, 1)
-    local cfgNameInput = mk("TextBox", {
-        Size=UDim2.new(1,-16,1,0), Position=UDim2.fromOffset(10,0),
-        BackgroundTransparency=1, Font=F_BODY, TextSize=13, TextColor3=C.ink,
-        PlaceholderText="Config name...", PlaceholderColor3=C.ink2,
-        Text="", ClearTextOnFocus=false, TextXAlignment=Enum.TextXAlignment.Left
-    }, cfgNameBox)
+    local cfgNameBox=mk("Frame",{Size=UDim2.new(1,-130,0,34),Position=UDim2.fromOffset(0,0),BackgroundColor3=C.card2,BorderSizePixel=0},configsPanel)
+    corner(cfgNameBox,9) stroke(cfgNameBox,C.line,1)
+    local cfgNameInput=mk("TextBox",{
+        Size=UDim2.new(1,-16,1,0),Position=UDim2.fromOffset(10,0),BackgroundTransparency=1,
+        Font=F_BODY,TextSize=13,TextColor3=C.ink,PlaceholderText="Config name...",
+        PlaceholderColor3=C.ink2,Text="",ClearTextOnFocus=false,TextXAlignment=Enum.TextXAlignment.Left
+    },cfgNameBox)
 
-    local saveCfgBtn = btn({Size=UDim2.fromOffset(120,34), Position=UDim2.new(1,-120,0,0), BackgroundColor3=C.accent}, configsPanel)
-    corner(saveCfgBtn, 9)
-    mk("TextLabel", {Size=UDim2.fromScale(1,1), BackgroundTransparency=1, Font=Enum.Font.GothamBold, TextSize=12, TextColor3=C.white, Text="Save current"}, saveCfgBtn)
+    local saveCfgBtn=btn({Size=UDim2.fromOffset(120,34),Position=UDim2.new(1,-120,0,0),BackgroundColor3=C.accent},configsPanel)
+    corner(saveCfgBtn,9)
+    mk("TextLabel",{Size=UDim2.fromScale(1,1),BackgroundTransparency=1,Font=Enum.Font.GothamBold,TextSize=12,TextColor3=C.white,Text="Save current"},saveCfgBtn)
 
-    local cfgListFrame = mk("ScrollingFrame", {
-        Size=UDim2.new(1,0,1,-52), Position=UDim2.fromOffset(0,44),
-        BackgroundTransparency=1, BorderSizePixel=0, CanvasSize=UDim2.new(0,0,0,0),
-        AutomaticCanvasSize=Enum.AutomaticSize.Y, ScrollBarThickness=4, ScrollBarImageColor3=C.ink2,
-        ClipsDescendants=true
-    }, configsPanel)
-    local cfgLayout = Instance.new("UIListLayout")
-    cfgLayout.Padding = UDim.new(0,6)
-    cfgLayout.SortOrder = Enum.SortOrder.LayoutOrder
-    cfgLayout.Parent = cfgListFrame
+    local cfgListFrame=mk("ScrollingFrame",{
+        Size=UDim2.new(1,0,1,-52),Position=UDim2.fromOffset(0,44),BackgroundTransparency=1,
+        BorderSizePixel=0,CanvasSize=UDim2.new(0,0,0,0),AutomaticCanvasSize=Enum.AutomaticSize.Y,
+        ScrollBarThickness=4,ScrollBarImageColor3=C.ink2,ClipsDescendants=true
+    },configsPanel)
+    local cfgLayout=Instance.new("UIListLayout")
+    cfgLayout.Padding=UDim.new(0,6) cfgLayout.SortOrder=Enum.SortOrder.LayoutOrder cfgLayout.Parent=cfgListFrame
 
     local function renderConfigs()
-        for _, c in ipairs(cfgListFrame:GetChildren()) do
+        for _,c in ipairs(cfgListFrame:GetChildren()) do
             if c:IsA("TextButton") or c:IsA("Frame") or c:IsA("TextLabel") then c:Destroy() end
         end
-        local names = {}
-        for n in pairs(Configs.list) do table.insert(names, n) end
-        table.sort(names, function(a,b) return a:lower() < b:lower() end)
-        if #names == 0 then
-            mk("TextLabel", {Size=UDim2.new(1,0,0,50), BackgroundTransparency=1, Font=F_BODY, TextSize=13, TextColor3=C.ink2, Text="No saved configs"}, cfgListFrame)
+        local names={}
+        for n in pairs(Configs.list) do table.insert(names,n) end
+        table.sort(names,function(a,b) return a:lower()<b:lower() end)
+        if #names==0 then
+            mk("TextLabel",{Size=UDim2.new(1,0,0,50),BackgroundTransparency=1,Font=F_BODY,TextSize=13,TextColor3=C.ink2,Text="No saved configs"},cfgListFrame)
             return
         end
-        for i, name in ipairs(names) do
-            local cfg = Configs.list[name]
-            local count = 0
-            for _ in pairs(cfg.owned) do count = count + 1 end
-            local row = btn({Size=UDim2.new(1,-6,0,46), BackgroundColor3=C.card2, LayoutOrder=i}, cfgListFrame)
-            corner(row, 10)
-            mk("TextLabel", {Size=UDim2.new(1,-260,0,20), Position=UDim2.fromOffset(12,4), BackgroundTransparency=1, Font=F_BODY, TextSize=13, TextColor3=C.ink, TextXAlignment=Enum.TextXAlignment.Left, Text=name}, row)
-            mk("TextLabel", {Size=UDim2.new(1,-260,0,14), Position=UDim2.fromOffset(12,24), BackgroundTransparency=1, Font=F_MONO, TextSize=10, TextColor3=C.ink2, Text=("%d skins · %s"):format(count, os.date("%H:%M %d.%m", cfg.updated))}, row)
+        for i,name in ipairs(names) do
+            local cfg=Configs.list[name]
+            local count=0
+            for _ in pairs(cfg.owned) do count=count+1 end
+            local row=btn({Size=UDim2.new(1,-6,0,46),BackgroundColor3=C.card2,LayoutOrder=i},cfgListFrame)
+            corner(row,10)
+            mk("TextLabel",{Size=UDim2.new(1,-260,0,20),Position=UDim2.fromOffset(12,4),BackgroundTransparency=1,Font=F_BODY,TextSize=13,TextColor3=C.ink,TextXAlignment=Enum.TextXAlignment.Left,Text=name},row)
+            mk("TextLabel",{Size=UDim2.new(1,-260,0,14),Position=UDim2.fromOffset(12,24),BackgroundTransparency=1,Font=F_MONO,TextSize=10,TextColor3=C.ink2,Text=("%d skins · %s"):format(count,os.date("%H:%M %d.%m",cfg.updated))},row)
 
-            local applyBtn = btn({Size=UDim2.fromOffset(70,30), Position=UDim2.new(1,-210,0.5,-15), BackgroundColor3=C.accent}, row)
-            corner(applyBtn, 8)
-            mk("TextLabel", {Size=UDim2.fromScale(1,1), BackgroundTransparency=1, Font=Enum.Font.GothamBold, TextSize=11, TextColor3=C.white, Text="Apply"}, applyBtn)
+            local applyBtn=btn({Size=UDim2.fromOffset(70,30),Position=UDim2.new(1,-210,0.5,-15),BackgroundColor3=C.accent},row)
+            corner(applyBtn,8)
+            mk("TextLabel",{Size=UDim2.fromScale(1,1),BackgroundTransparency=1,Font=Enum.Font.GothamBold,TextSize=11,TextColor3=C.white,Text="Apply"},applyBtn)
             applyBtn.Activated:Connect(function()
-                configsApply(name)
-                renderList()
+                configsApply(name) renderList()
             end)
 
-            local autoActive = Configs.autoload == name
-            local autoBtn = btn({Size=UDim2.fromOffset(70,30), Position=UDim2.new(1,-135,0.5,-15), BackgroundColor3=autoActive and C.good or C.card}, row)
-            corner(autoBtn, 8); stroke(autoBtn, C.line, 1)
-            mk("TextLabel", {Size=UDim2.fromScale(1,1), BackgroundTransparency=1, Font=F_MONO, TextSize=10, TextColor3=autoActive and C.white or C.ink2, Text="AUTO"}, autoBtn)
+            local autoActive=Configs.autoload==name
+            local autoBtn=btn({Size=UDim2.fromOffset(70,30),Position=UDim2.new(1,-135,0.5,-15),BackgroundColor3=autoActive and C.good or C.card},row)
+            corner(autoBtn,8) stroke(autoBtn,C.line,1)
+            mk("TextLabel",{Size=UDim2.fromScale(1,1),BackgroundTransparency=1,Font=F_MONO,TextSize=10,TextColor3=autoActive and C.white or C.ink2,Text="AUTO"},autoBtn)
             autoBtn.Activated:Connect(function()
-                if Configs.autoload == name then Configs.autoload = "" elseif Configs.list[name] then Configs.autoload = name end
-                configsSave()
-                renderConfigs()
+                if Configs.autoload==name then Configs.autoload="" elseif Configs.list[name] then Configs.autoload=name end
+                configsSave() renderConfigs()
             end)
 
-            local delBtn = btn({Size=UDim2.fromOffset(55,30), Position=UDim2.new(1,-60,0.5,-15), BackgroundColor3=C.redBg}, row)
-            corner(delBtn, 8)
-            mk("TextLabel", {Size=UDim2.fromScale(1,1), BackgroundTransparency=1, Font=Enum.Font.GothamBold, TextSize=11, TextColor3=C.red, Text="Del"}, delBtn)
+            local delBtn=btn({Size=UDim2.fromOffset(55,30),Position=UDim2.new(1,-60,0.5,-15),BackgroundColor3=C.redBg},row)
+            corner(delBtn,8)
+            mk("TextLabel",{Size=UDim2.fromScale(1,1),BackgroundTransparency=1,Font=Enum.Font.GothamBold,TextSize=11,TextColor3=C.red,Text="Del"},delBtn)
             delBtn.Activated:Connect(function()
-                Configs.list[name] = nil
-                if Configs.autoload == name then Configs.autoload = "" end
-                configsSave()
-                renderConfigs()
+                Configs.list[name]=nil
+                if Configs.autoload==name then Configs.autoload="" end
+                configsSave() renderConfigs()
             end)
         end
     end
 
     saveCfgBtn.Activated:Connect(function()
-        if configsSaveCurrent(cfgNameInput.Text) then cfgNameInput.Text = "" end
+        if configsSaveCurrent(cfgNameInput.Text) then cfgNameInput.Text="" end
         renderConfigs()
     end)
 
     local function setTab(manageActive)
         if manageActive then
-            managePanel.Visible = true
-            configsPanel.Visible = false
-            tabManage.BackgroundColor3 = C.accent
-            tabConfigs.BackgroundColor3 = C.card2
+            managePanel.Visible=true configsPanel.Visible=false
+            tabManage.BackgroundColor3=C.accent tabConfigs.BackgroundColor3=C.card2
         else
-            managePanel.Visible = false
-            configsPanel.Visible = true
-            tabManage.BackgroundColor3 = C.card2
-            tabConfigs.BackgroundColor3 = C.accent
+            managePanel.Visible=false configsPanel.Visible=true
+            tabManage.BackgroundColor3=C.card2 tabConfigs.BackgroundColor3=C.accent
             renderConfigs()
         end
     end
@@ -1002,48 +1043,36 @@ do
     tabConfigs.Activated:Connect(function() setTab(false) end)
 
     -- === RED RESET BUTTON ===
-    local resetBtn = btn({
-        Size = UDim2.new(1,-40,0,34),
-        Position = UDim2.new(0,20,1,-42),
-        BackgroundColor3 = C.redBg,
-        ZIndex = 2
-    }, card)
-    corner(resetBtn, 9); stroke(resetBtn, C.red, 1)
-    mk("TextLabel", {
-        Size = UDim2.fromScale(1,1), BackgroundTransparency=1,
-        Font=Enum.Font.GothamBold, TextSize=12, TextColor3=C.red,
-        Text="RESET CHARACTER  (apply skins)"
-    }, resetBtn)
-    resetBtn.Activated:Connect(function()
-        autoRefreshCharacter(0.15)
-    end)
+    local resetBtn=btn({Size=UDim2.new(1,-40,0,34),Position=UDim2.new(0,20,1,-42),BackgroundColor3=C.redBg,ZIndex=2},card)
+    corner(resetBtn,9) stroke(resetBtn,C.red,1)
+    mk("TextLabel",{Size=UDim2.fromScale(1,1),BackgroundTransparency=1,Font=Enum.Font.GothamBold,TextSize=12,TextColor3=C.red,Text="RESET CHARACTER  (apply skins)"},resetBtn)
+    resetBtn.Activated:Connect(function() autoRefreshCharacter(0.15) end)
 
     local function openWin()
-        win.Visible = true
-        card.GroupTransparency = 1
-        pop.Scale = 0.93
-        TS:Create(card, TweenInfo.new(0.25), {GroupTransparency=0}):Play()
-        TS:Create(pop, TweenInfo.new(0.3, Enum.EasingStyle.Back), {Scale=1}):Play()
+        win.Visible=true
+        card.GroupTransparency=1 pop.Scale=0.93
+        TS:Create(card,TweenInfo.new(0.25),{GroupTransparency=0}):Play()
+        TS:Create(pop,TweenInfo.new(0.3,Enum.EasingStyle.Back),{Scale=1}):Play()
         fitWin()
     end
     local function closeWin()
-        TS:Create(card, TweenInfo.new(0.16), {GroupTransparency=1}):Play()
-        TS:Create(pop, TweenInfo.new(0.16), {Scale=0.94}):Play()
-        task.delay(0.16, function()
-            if card.GroupTransparency > 0.95 then win.Visible = false end
+        TS:Create(card,TweenInfo.new(0.16),{GroupTransparency=1}):Play()
+        TS:Create(pop,TweenInfo.new(0.16),{Scale=0.94}):Play()
+        task.delay(0.16,function()
+            if card.GroupTransparency>0.95 then win.Visible=false end
         end)
     end
 
-    draggable(floatBtn, floatBtn, nil, false)
+    draggable(floatBtn,floatBtn,nil,false)
     floatBtn.Activated:Connect(function()
         if win.Visible then closeWin() else openWin() end
     end)
     closeBtn.Activated:Connect(closeWin)
-    draggable(bar, win, nil, true)
+    draggable(bar,win,nil,true)
 
-    UIS.InputBegan:Connect(function(i, gp)
+    UIS.InputBegan:Connect(function(i,gp)
         if gp then return end
-        if i.KeyCode == Enum.KeyCode.RightShift then
+        if i.KeyCode==Enum.KeyCode.RightShift then
             if win.Visible then closeWin() else openWin() end
         end
     end)
@@ -1054,18 +1083,18 @@ do
 end
 
 local function isMurder()
-    local ok, result = pcall(function()
-        if not LocalPlayer or typeof(LocalPlayer) ~= "Instance" then return false end
-        local char = LocalPlayer.Character
-        if char and typeof(char) == "Instance" then
-            for _, v in pairs(char:GetChildren()) do
-                if v:IsA("Tool") and v:GetAttribute("ItemType") == "Knife" then return true end
+    local ok,result=pcall(function()
+        if not LocalPlayer or typeof(LocalPlayer)~="Instance" then return false end
+        local char=LocalPlayer.Character
+        if char and typeof(char)=="Instance" then
+            for _,v in pairs(char:GetChildren()) do
+                if v:IsA("Tool") and v:GetAttribute("ItemType")=="Knife" then return true end
             end
         end
-        local bp = LocalPlayer:FindFirstChild("Backpack")
+        local bp=LocalPlayer:FindFirstChild("Backpack")
         if bp then
-            for _, v in pairs(bp:GetChildren()) do
-                if v:IsA("Tool") and v:GetAttribute("ItemType") == "Knife" then return true end
+            for _,v in pairs(bp:GetChildren()) do
+                if v:IsA("Tool") and v:GetAttribute("ItemType")=="Knife" then return true end
             end
         end
         return false
@@ -1075,69 +1104,69 @@ end
 
 game.Workspace.ChildAdded:Connect(function(ch)
     pcall(function()
-        if ch and ch:IsA("BasePart") and ch.Name == "StuckKnife" then
-            local mesh = ch:WaitForChild("Mesh", 5)
+        if ch and ch:IsA("BasePart") and ch.Name=="StuckKnife" then
+            local mesh=ch:WaitForChild("Mesh",5)
             if mesh and isMurder() then
-                local equipped = ProfileData and ProfileData.Weapons and ProfileData.Weapons.Equipped
-                local knifeName = equipped and equipped.Knife
-                local d = getWeaponData(knifeName)
+                local equipped=ProfileData and ProfileData.Weapons and ProfileData.Weapons.Equipped
+                local knifeName=equipped and equipped.Knife
+                local d=getWeaponData(knifeName)
                 if d and d.meshid then
-                    mesh.MeshId = d.meshid
-                    mesh.TextureId = d.textureid
-                    mesh.Scale = getScale(d)
-                    syncChroma(ch, d)
-                    syncExtras(ch, d)
+                    mesh.MeshId=d.meshid
+                    mesh.TextureId=d.textureid
+                    mesh.Scale=getScale(d)
+                    syncChroma(ch,d)
+                    syncExtras(ch,d)
                 end
             end
         end
     end)
 end)
 
-local seenErr = {}
-while task.wait() do
-    local ok, err = pcall(function()
-        if not LocalPlayer or typeof(LocalPlayer) ~= "Instance" then return end
-        local char = LocalPlayer.Character
-        if not char or typeof(char) ~= "Instance" or not char.Parent then return end
+local seenErr={}
+while task.wait(0.12) do
+    local ok,err=pcall(function()
+        if not LocalPlayer or typeof(LocalPlayer)~="Instance" then return end
+        local char=LocalPlayer.Character
+        if not char or typeof(char)~="Instance" or not char.Parent then return end
 
-        local equipped = ProfileData and ProfileData.Weapons and ProfileData.Weapons.Equipped
+        local equipped=ProfileData and ProfileData.Weapons and ProfileData.Weapons.Equipped
         if not equipped then return end
 
-        local knifeName = equipped.Knife
-        local gunName = equipped.Gun
+        local knifeName=equipped.Knife
+        local gunName=equipped.Gun
 
-        for _, tool in pairs(char:GetChildren()) do
+        for _,tool in pairs(char:GetChildren()) do
             if tool and tool:IsA("Tool") then
-                local itemType = tool:GetAttribute("ItemType")
-                local handle = tool:FindFirstChild("Handle")
+                local itemType=tool:GetAttribute("ItemType")
+                local handle=tool:FindFirstChild("Handle")
                 if handle then
-                    if itemType == "Knife" and knifeName then
-                        local d = getWeaponData(knifeName)
-                        if d then applyWeaponMesh(handle, d, "Knife") end
-                    elseif itemType == "Gun" and gunName then
-                        local d = getWeaponData(gunName)
-                        if d then applyWeaponMesh(handle, d, "Gun") end
+                    if itemType=="Knife" and knifeName then
+                        local d=getWeaponData(knifeName)
+                        if d then applyWeaponMesh(handle,d,"Knife") end
+                    elseif itemType=="Gun" and gunName then
+                        local d=getWeaponData(gunName)
+                        if d then applyWeaponMesh(handle,d,"Gun") end
                     end
                 end
             end
         end
 
-        local refGun = char:FindFirstChild("DisplayRefGun")
-        if refGun and refGun.Value and typeof(refGun.Value) == "Instance" and gunName then
-            local d = getWeaponData(gunName)
-            if d then applyWeaponMesh(refGun.Value, d) end
+        local refGun=char:FindFirstChild("DisplayRefGun")
+        if refGun and refGun.Value and typeof(refGun.Value)=="Instance" and gunName then
+            local d=getWeaponData(gunName)
+            if d then applyWeaponMesh(refGun.Value,d) end
         end
 
-        local refKnife = char:FindFirstChild("DisplayRefKnife")
-        if refKnife and refKnife.Value and typeof(refKnife.Value) == "Instance" and knifeName then
-            local d = getWeaponData(knifeName)
-            if d then applyWeaponMesh(refKnife.Value, d) end
+        local refKnife=char:FindFirstChild("DisplayRefKnife")
+        if refKnife and refKnife.Value and typeof(refKnife.Value)=="Instance" and knifeName then
+            local d=getWeaponData(knifeName)
+            if d then applyWeaponMesh(refKnife.Value,d) end
         end
     end)
     if not ok then
-        err = tostring(err)
+        err=tostring(err)
         if not seenErr[err] then
-            seenErr[err] = true
+            seenErr[err]=true
             warn("[skin] "..err)
         end
     end
