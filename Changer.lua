@@ -401,23 +401,43 @@ local function pushInventory()
         local tbl=filtergc("table",{Keys={"UpdateInventory"}},true)
         if not tbl or type(tbl.UpdateInventory)~="function" then return end
         local UpdateInventory=tbl.UpdateInventory
+
+        local fallbackArg=nil
+        pcall(function()
+            if LocalPlayer and typeof(LocalPlayer)=="Instance" then
+                local bp=LocalPlayer:FindFirstChild("Backpack")
+                if bp then fallbackArg=bp end
+                if not fallbackArg then
+                    local pg=LocalPlayer:FindFirstChild("PlayerGui")
+                    if pg then fallbackArg=pg end
+                end
+                if not fallbackArg then fallbackArg=LocalPlayer end
+            end
+        end)
+
         for _,func in pairs(getgc()) do
-            if typeof(func)=="function" and islclosure(func) then
-                local upvals=debug.getupvalues(func)
-                if #upvals==2 then
-                    local ok,src=pcall(debug.info,func,"s")
-                    if ok and src then
-                        local sl=tostring(src):lower()
-                        if sl:find("inventor") or sl:find("weapon") or sl:find("profile") then
-                            local ok2=pcall(UpdateInventory,upvals[2],InventoryModule.MyInventory)
-                            if ok2 then pushed=true end
+            pcall(function()
+                if typeof(func)=="function" and islclosure(func) then
+                    local upvals=debug.getupvalues(func)
+                    if upvals and #upvals==2 then
+                        local arg2=upvals[2]
+                        if arg2 and typeof(arg2)=="Instance" then
+                            local ok,src=pcall(debug.info,func,"s")
+                            if ok and src then
+                                local sl=tostring(src):lower()
+                                if sl:find("inventor") or sl:find("weapon") or sl:find("profile") then
+                                    local ok2=pcall(UpdateInventory,arg2,InventoryModule.MyInventory)
+                                    if ok2 then pushed=true end
+                                end
+                            end
                         end
                     end
                 end
-            end
+            end)
         end
-        if not pushed and ProfileData and ProfileData.Weapons and ProfileData.Weapons.Owned then
-            local ok=pcall(UpdateInventory,ProfileData.Weapons.Owned,InventoryModule.MyInventory)
+
+        if not pushed and fallbackArg then
+            local ok=pcall(UpdateInventory,fallbackArg,InventoryModule.MyInventory)
             if ok then pushed=true end
         end
     end)
@@ -428,7 +448,7 @@ local function autoRefreshCharacter(delay)
     task.delay(delay or 0.35,function()
         pcall(function()
             local char=LocalPlayer and LocalPlayer.Character
-            if char and char.Parent then
+            if char and typeof(char)=="Instance" and char.Parent then
                 local hum=char:FindFirstChildOfClass("Humanoid")
                 if hum and hum.Health>0 then hum.Health=0 end
             end
@@ -456,8 +476,12 @@ local function unlockAll(shouldReset)
         end
     end
     log(("granted %d weapons, blocked %d"):format(granted,blockedCount))
-    local pushed=pushInventory()
-    if shouldReset and granted>0 then autoRefreshCharacter(0.35) end
+
+    local pushed=false
+    if shouldReset then
+        pushed=pushInventory()
+        if granted>0 then autoRefreshCharacter(0.35) end
+    end
     return granted,pushed
 end
 
@@ -494,7 +518,11 @@ do
         s.Color=col s.Thickness=th or 1 s.ApplyStrokeMode=Enum.ApplyStrokeMode.Border s.Parent=o
         return s
     end
-    local function btn(props,parent) props.AutoButtonColor=false props.Text="" return mk("TextButton",props,parent) end
+    local function btn(props,parent)
+        props.AutoButtonColor=false
+        props.Text=""
+        return mk("TextButton",props,parent)
+    end
     local function shadowStack(parent,radius,spread,count)
         for i=1,count do
             local s=mk("Frame",{Size=UDim2.fromScale(1,1),AnchorPoint=Vector2.new(0.5,0.5),
@@ -605,10 +633,9 @@ do
     task.spawn(function() while gui.Parent do fit() task.wait(1) end end)
 
     local bar=btn({Size=UDim2.new(1,0,0,56),BackgroundTransparency=1,ZIndex=2},card)
-    mk("Frame",{Size=UDim2.fromOffset(32,4),Position=UDim2.new(0.5,-16,0,7),
+    local barDecor=mk("Frame",{Size=UDim2.fromOffset(32,4),Position=UDim2.new(0.5,-16,0,7),
         BackgroundColor3=C.line,BorderSizePixel=0},bar)
-    local barDecor = bar:FindFirstChildWhichIsA("Frame")
-    if barDecor then corner(barDecor,2) end
+    corner(barDecor,2)
 
     local logoBox=mk("Frame",{Size=UDim2.fromOffset(34,34),Position=UDim2.fromOffset(18,18),
         BackgroundColor3=C.accent,BorderSizePixel=0},bar)
@@ -1013,13 +1040,14 @@ end
 
 local function isMurder()
     local ok,result=pcall(function()
-        local char=LocalPlayer and LocalPlayer.Character
-        if char then
+        if not LocalPlayer or typeof(LocalPlayer)~="Instance" then return false end
+        local char=LocalPlayer.Character
+        if char and typeof(char)=="Instance" then
             for _,v in pairs(char:GetChildren()) do
                 if v:IsA("Tool") and v:GetAttribute("ItemType")=="Knife" then return true end
             end
         end
-        local bp = LocalPlayer and LocalPlayer:FindFirstChild("Backpack")
+        local bp=LocalPlayer:FindFirstChild("Backpack")
         if bp then
             for _,v in pairs(bp:GetChildren()) do
                 if v:IsA("Tool") and v:GetAttribute("ItemType")=="Knife" then return true end
@@ -1053,8 +1081,10 @@ end)
 local seenErr={}
 while task.wait() do
     local ok,err=pcall(function()
-        local char=LocalPlayer and LocalPlayer.Character
-        if not char or not char.Parent then return end
+        if not LocalPlayer or typeof(LocalPlayer)~="Instance" then return end
+        local char=LocalPlayer.Character
+        if not char or typeof(char)~="Instance" or not char.Parent then return end
+
         local equipped = ProfileData and ProfileData.Weapons and ProfileData.Weapons.Equipped
         if not equipped then return end
 
