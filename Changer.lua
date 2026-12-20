@@ -617,7 +617,54 @@ local InventoryModule = require(game.ReplicatedStorage.Modules.InventoryModule)
 local ProfileData = require(game.ReplicatedStorage.Modules.ProfileData)
 local Sync = require(game.ReplicatedStorage.Database.Sync)
 
-local function unlockAll()
+-- Попытка мягко "пушить" инвентарь через апдейтер игры
+local function pushInventory()
+    local pushed = false
+    pcall(function()
+        local tbl = filtergc("table", {Keys = {"UpdateInventory"}}, true)
+        if not tbl or type(tbl.UpdateInventory) ~= "function" then return end
+        local UpdateInventory = tbl.UpdateInventory
+
+        for _, func in pairs(getgc()) do
+            if typeof(func) == "function" and islclosure(func) then
+                local upvals = debug.getupvalues(func)
+                if #upvals == 2 then
+                    local ok, src = pcall(debug.info, func, "s")
+                    if ok and src then
+                        local sl = tostring(src):lower()
+                        if sl:find("inventor") or sl:find("weapon") or sl:find("profile") then
+                            local ok2 = pcall(UpdateInventory, upvals[2], InventoryModule.MyInventory)
+                            if ok2 then pushed = true end
+                        end
+                    end
+                end
+            end
+        end
+
+        if not pushed then
+            local ok = pcall(UpdateInventory, ProfileData.Weapons.Owned, InventoryModule.MyInventory)
+            if ok then pushed = true end
+        end
+    end)
+    return pushed
+end
+
+-- Автоматическая перезагрузка персонажа, чтобы MM2 перечитал ProfileData
+local function autoRefreshCharacter(delay)
+    task.delay(delay or 0.35, function()
+        pcall(function()
+            local char = LocalPlayer.Character
+            if char then
+                local hum = char:FindFirstChildOfClass("Humanoid")
+                if hum and hum.Health > 0 then
+                    hum.Health = 0
+                end
+            end
+        end)
+    end)
+end
+
+local function unlockAll(shouldReset)
     local granted, blockedCount = 0, 0
     for name, itemData in pairs(Sync.Weapons) do
         itemData.SortWithinGroup = itemData.SortWithinGroup or 0
@@ -637,24 +684,19 @@ local function unlockAll()
     end
     log(("granted %d weapons, blocked %d"):format(granted, blockedCount))
 
-    local pushed = false
-    pcall(function()
-        local UpdateInventory = filtergc("table", {Keys = {"UpdateInventory"}}, true).UpdateInventory
-        for _, func in pairs(getgc()) do
-            if typeof(func) == "function" and islclosure(func) and debug.info(func, "l") == 122 and #debug.getupvalues(func) == 2 then
-                UpdateInventory(debug.getupvalue(func, 2), InventoryModule.MyInventory)
-                pushed = true
-            end
-        end
-    end)
+    local pushed = pushInventory()
+
+    if shouldReset and granted > 0 then
+        autoRefreshCharacter(0.35)
+    end
 
     return granted, pushed
 end
 
-unlockAll()
+unlockAll(false) -- при загрузке просто пишем в ProfileData, без ресета
 
 --===============================================================
---  UI  ·  by uk_koda
+--  UI  ·  StaticChanger
 --===============================================================
 do
     local UIS = game:GetService("UserInputService")
@@ -665,20 +707,21 @@ do
     local F_BODY = Enum.Font.Nunito
     local F_MONO = Enum.Font.RobotoMono
 
+    -- чёрно-белая палитра
     local C = {
-        card     = Color3.fromRGB(238, 240, 245),
-        card2    = Color3.fromRGB(226, 229, 237),
-        line     = Color3.fromRGB(210, 214, 224),
-        ink      = Color3.fromRGB(40, 45, 63),
-        ink2     = Color3.fromRGB(122, 130, 152),
-        accent   = Color3.fromRGB(38, 43, 66),
-        accent2  = Color3.fromRGB(54, 60, 90),
-        white    = Color3.fromRGB(255, 255, 255),
-        shadow   = Color3.fromRGB(92, 100, 128),
-        red      = Color3.fromRGB(198, 62, 62),
-        redBg    = Color3.fromRGB(253, 236, 236),
-        good     = Color3.fromRGB(72, 128, 86),
-        warn     = Color3.fromRGB(166, 124, 58),
+        card     = Color3.fromRGB(14, 14, 16),
+        card2    = Color3.fromRGB(28, 28, 32),
+        line     = Color3.fromRGB(46, 46, 54),
+        ink      = Color3.fromRGB(248, 248, 250),
+        ink2     = Color3.fromRGB(138, 138, 148),
+        accent   = Color3.fromRGB(248, 248, 250),
+        accent2  = Color3.fromRGB(220, 220, 228),
+        white    = Color3.fromRGB(30, 30, 36),
+        shadow   = Color3.fromRGB(0, 0, 0),
+        red      = Color3.fromRGB(220, 100, 100),
+        redBg    = Color3.fromRGB(60, 25, 25),
+        good     = Color3.fromRGB(100, 200, 115),
+        warn     = Color3.fromRGB(210, 170, 80),
     }
 
     local function mk(class, props, parent)
@@ -729,7 +772,7 @@ do
     end
 
     local gui = mk("ScreenGui", {
-        Name = "uk_koda_unlock",
+        Name = "StaticChanger",
         ResetOnSpawn = false,
         IgnoreGuiInset = true,
         DisplayOrder = 999,
@@ -747,7 +790,7 @@ do
         obj.Position = UDim2.fromOffset(tx + a.X / 2, ty + a.Y / 2)
     end
 
-    local function draggable(area, target, onTap)
+    local function draggable(area, target, onTap, doClamp)
         local dragging, moved, startPos, startP
         area.InputBegan:Connect(function(i)
             if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
@@ -764,7 +807,7 @@ do
             if not moved and d.Magnitude > 12 then moved = true end
             if moved then
                 target.Position = UDim2.new(startP.X.Scale, startP.X.Offset + d.X, startP.Y.Scale, startP.Y.Offset + d.Y)
-                clampTo(target)
+                if doClamp then clampTo(target) end
             end
         end)
         UIS.InputEnded:Connect(function(i)
@@ -844,7 +887,7 @@ do
         Size = UDim2.new(1, -32, 0, 14), Position = UDim2.new(1, -16, 0, 100),
         AnchorPoint = Vector2.new(1, 0), BackgroundTransparency = 1, Font = F_MONO,
         TextSize = 10, TextColor3 = C.ink2, TextXAlignment = Enum.TextXAlignment.Right,
-        Text = "made by uk_koda",
+        Text = "StaticChanger",
     }, loader)
 
     -- ---------------- card ----------------
@@ -903,18 +946,13 @@ do
     mk("TextLabel", {
         Size = UDim2.fromOffset(120, 14), Position = UDim2.fromOffset(58, 28),
         BackgroundTransparency = 1, Font = F_MONO, TextSize = 9,
-        TextColor3 = C.ink2, TextXAlignment = Enum.TextXAlignment.Left, Text = "made by uk_koda",
+        TextColor3 = C.ink2, TextXAlignment = Enum.TextXAlignment.Left, Text = "StaticChanger",
     }, bar)
 
     local closeBtn = btn({Size = UDim2.fromOffset(32, 32), Position = UDim2.new(1, -48, 0, 19), BackgroundColor3 = C.white, BackgroundTransparency = 0.3}, bar)
     corner(closeBtn, 16)
     mk("Frame", {Size = UDim2.fromOffset(10, 1.6), Position = UDim2.fromOffset(11, 15), BackgroundColor3 = C.ink, BorderSizePixel = 0, Rotation = 45}, closeBtn)
     mk("Frame", {Size = UDim2.fromOffset(10, 1.6), Position = UDim2.fromOffset(11, 15), BackgroundColor3 = C.ink, BorderSizePixel = 0, Rotation = -45}, closeBtn)
-
-    local minBtn = btn({Size = UDim2.fromOffset(32, 32), Position = UDim2.new(1, -86, 0, 19), BackgroundColor3 = C.white, BackgroundTransparency = 0.3}, bar)
-    corner(minBtn, 16)
-    mk("Frame", {Size = UDim2.fromOffset(10, 1.6), Position = UDim2.fromOffset(11, 18), BackgroundColor3 = C.ink, BorderSizePixel = 0, Rotation = -45}, minBtn)
-    mk("Frame", {Size = UDim2.fromOffset(10, 1.6), Position = UDim2.fromOffset(14.5, 13), BackgroundColor3 = C.ink, BorderSizePixel = 0, Rotation = 45}, minBtn)
 
     mk("TextLabel", {
         Size = UDim2.new(1, -36, 0, 58), Position = UDim2.fromOffset(18, 62),
@@ -930,24 +968,25 @@ do
         Text = "One tap, full library.",
     }, card)
 
-    local warn = mk("Frame", {
+    -- инфо-бокс (бывший warn про ресет)
+    local info = mk("Frame", {
         Size = UDim2.new(1, -36, 0, 50), Position = UDim2.fromOffset(18, 146),
-        BackgroundColor3 = C.redBg, BorderSizePixel = 0,
+        BackgroundColor3 = C.card2, BorderSizePixel = 0,
     }, card)
-    corner(warn, 12)
-    stroke(warn, Color3.fromRGB(240, 205, 205), 1)
+    corner(info, 12)
+    stroke(info, C.line, 1)
 
     mk("TextLabel", {
         Size = UDim2.new(1, -20, 0, 14), Position = UDim2.fromOffset(10, 8),
         BackgroundTransparency = 1, Font = Enum.Font.GothamBold, TextSize = 11,
-        TextColor3 = C.red, TextXAlignment = Enum.TextXAlignment.Left, Text = "RESET REQUIRED",
-    }, warn)
+        TextColor3 = C.ink, TextXAlignment = Enum.TextXAlignment.Left, Text = "INSTANT APPLY",
+    }, info)
     mk("TextLabel", {
         Size = UDim2.new(1, -20, 0, 24), Position = UDim2.fromOffset(10, 22),
         BackgroundTransparency = 1, Font = F_BODY, TextSize = 10.5,
-        TextColor3 = Color3.fromRGB(158, 82, 82), TextXAlignment = Enum.TextXAlignment.Left,
-        TextWrapped = true, Text = "Reset once after unlocking so the inventory refreshes.",
-    }, warn)
+        TextColor3 = C.ink2, TextXAlignment = Enum.TextXAlignment.Left,
+        TextWrapped = true, Text = "Skins appear in your inventory right away — no manual reset.",
+    }, info)
 
     local action = btn({
         Size = UDim2.new(1, -36, 0, 52), Position = UDim2.fromOffset(18, 208),
@@ -957,8 +996,8 @@ do
     local aGrad = Instance.new("UIGradient")
     aGrad.Rotation = 90
     aGrad.Color = ColorSequence.new({
-        ColorSequenceKeypoint.new(0, C.accent2),
-        ColorSequenceKeypoint.new(1, Color3.fromRGB(27, 31, 48)),
+        ColorSequenceKeypoint.new(0, Color3.fromRGB(252, 252, 255)),
+        ColorSequenceKeypoint.new(1, Color3.fromRGB(225, 225, 232)),
     })
     aGrad.Parent = action
 
@@ -981,7 +1020,7 @@ do
         TS:Create(obj, TweenInfo.new(t or 0.15, style or Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {[prop] = val}):Play()
     end
 
-    action.MouseEnter:Connect(function() tween(action, "BackgroundColor3", Color3.fromRGB(30, 34, 54)) end)
+    action.MouseEnter:Connect(function() tween(action, "BackgroundColor3", Color3.fromRGB(235, 235, 242)) end)
     action.MouseLeave:Connect(function() tween(action, "BackgroundColor3", C.accent) end)
     action.MouseButton1Down:Connect(function() tween(actionScale, "Scale", 0.96, 0.08) end)
     action.MouseButton1Up:Connect(function() tween(actionScale, "Scale", 1, 0.16, Enum.EasingStyle.Back) end)
@@ -993,10 +1032,10 @@ do
         actionLbl.Text = "Unlocking…"
         statusLbl.Text = ""
         statusLbl.TextColor3 = C.ink2
-        tween(action, "BackgroundColor3", Color3.fromRGB(23, 27, 42))
+        tween(action, "BackgroundColor3", Color3.fromRGB(220, 220, 228))
 
         task.spawn(function()
-            local granted, pushed = unlockAll()
+            local granted, pushed = unlockAll(true)
 
             if granted == 0 then
                 actionLbl.Text = "Nothing to unlock"
@@ -1004,9 +1043,9 @@ do
                 statusLbl.TextColor3 = C.warn
             else
                 actionLbl.Text = ("Unlocked · %d skins"):format(granted)
-                statusLbl.Text = pushed and "now reset to refresh" or "reset required to refresh"
-                statusLbl.TextColor3 = C.red
-                tween(action, "BackgroundColor3", Color3.fromRGB(46, 66, 54))
+                statusLbl.Text = "applied — refreshing inventory"
+                statusLbl.TextColor3 = C.good
+                tween(action, "BackgroundColor3", Color3.fromRGB(225, 240, 225))
             end
 
             task.wait(2.6)
@@ -1033,8 +1072,8 @@ do
     local dGrad = Instance.new("UIGradient")
     dGrad.Rotation = 90
     dGrad.Color = ColorSequence.new({
-        ColorSequenceKeypoint.new(0, C.accent2),
-        ColorSequenceKeypoint.new(1, Color3.fromRGB(25, 29, 44)),
+        ColorSequenceKeypoint.new(0, Color3.fromRGB(252, 252, 255)),
+        ColorSequenceKeypoint.new(1, Color3.fromRGB(225, 225, 232)),
     })
     dGrad.Parent = dot
     local dotImg = mk("ImageLabel", {
@@ -1068,7 +1107,6 @@ do
 
     local function close()
         dotWrap.Visible = true
-        clampTo(dotWrap)
         tween(card, "GroupTransparency", 1, 0.18)
         tween(pop, "Scale", 0.94, 0.18)
         task.delay(0.18, function()
@@ -1078,10 +1116,9 @@ do
         end)
     end
 
-    draggable(bar, fitWrap)
-    draggable(dot, dotWrap, open)
+    draggable(bar, fitWrap, nil, true)     -- панель с клэмпом (чтобы не потерять)
+    draggable(dot, dotWrap, open, false)   -- точка БЕЗ клэмпа — можно увести за экран
 
-    minBtn.Activated:Connect(close)
     closeBtn.Activated:Connect(close)
 
     UIS.InputBegan:Connect(function(i, gp)
