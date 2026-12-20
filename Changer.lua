@@ -21,10 +21,12 @@ local CONFIG = {
     },
     UseDataGrip = false, ChromaSpeed = 0.18,
 }
+
 if CONFIG.RefreshData or not isfile("mm2data.lua") then
     local result = request({Url="https://raw.githubusercontent.com/Lutosys/opensrc/refs/heads/main/mm2meshes.lua",Method="GET"})
     if result and result.Success then writefile("mm2data.lua", result.Body) end
 end
+
 local chunk = loadfile("mm2data.lua")
 local data = chunk and chunk()
 if not data then return warn("[skin] failed to load data") end
@@ -38,6 +40,7 @@ local function log(...) if CONFIG.Debug then print("[skin]", ...) end end
 local function trim(s) return (tostring(s):gsub("^%s+",""):gsub("%s+$","")) end
 local function assetId(s) if type(s)~="string" then return nil end return s:match("%d+") end
 local function sameAsset(a,b) return assetId(a)==assetId(b) end
+
 local function isBlocked(name,w)
     local itemName = (type(w)=="table" and type(w.Meta)=="table" and w.Meta.ItemName) or ""
     local hay = (tostring(name).." "..tostring(itemName)):lower()
@@ -107,6 +110,7 @@ local function treeFromDisplay(display)
     end
     return root
 end
+
 local function addChildren(d,list)
     for _,c in ipairs(list or {}) do
         local cls,p=c.Class,c.Props or {}
@@ -124,6 +128,7 @@ local function addChildren(d,list)
         elseif EFFECT[cls] or (not SKIP[cls] and not BASEPART[cls]) then table.insert(d.rootItems,c) end
     end
 end
+
 local function analyze(name,w)
     local tree=w.Model
     if type(tree)~="table" then tree=type(w.Display)=="table" and treeFromDisplay(w.Display) or nil end
@@ -165,6 +170,7 @@ local function getWeaponData(name)
     dataCache[key]=d or false
     return d
 end
+
 local function getScale(d)
     if d.kind=="special" then return d.scale end
     local native=nativeSize(d.meshid)
@@ -187,8 +193,9 @@ local function clearChroma(part)
         chromaState[part]=nil
     end
 end
+
 local function syncChroma(part,d)
-    if not d then return end
+    if not d or not part then return end
     if #d.decals==0 and not d.chroma then clearChroma(part) return end
     local st=chromaState[part]
     if st and st.key==d.name then
@@ -218,6 +225,7 @@ local function syncChroma(part,d)
     end
     chromaState[part]={key=d.name,decals=list}
 end
+
 RunService.RenderStepped:Connect(function()
     local hue=(os.clock()*CONFIG.ChromaSpeed)%1
     local c=Color3.fromHSV(hue,1,1)
@@ -233,6 +241,7 @@ end)
 
 local mounts=setmetatable({},{__mode="k"})
 local hidden=setmetatable({},{__mode="k"})
+
 local function newMeshPart(meshId)
     local id=assetId(meshId)
     if id then
@@ -243,6 +252,7 @@ local function newMeshPart(meshId)
     pcall(function() mp.MeshId=trim(meshId or "") end)
     return mp
 end
+
 local function buildNode(node,parent,ctx)
     local cls=node.Class
     if SKIP[cls] then return nil end
@@ -280,6 +290,7 @@ local function buildNode(node,parent,ctx)
     ctx.count=ctx.count+1
     return inst
 end
+
 local function destroyMount(target)
     local m=mounts[target]
     if m then
@@ -288,7 +299,9 @@ local function destroyMount(target)
         mounts[target]=nil
     end
 end
+
 local function syncExtras(target,d)
+    if not target or not d then return end
     local m=mounts[target]
     if #d.extras==0 and #d.rootItems==0 then
         if m then destroyMount(target) end return
@@ -336,6 +349,7 @@ local function gripFor(d,meshid)
     elseif meshid:find("6600918074") then return CFrame.new(1,-0.36,0,0,0,1,0,1,0,-1,0,0) end
     return CFrame.fromMatrix(Vector3.new(0,-0.5,0.7),Vector3.new(1,0,0),Vector3.new(0,1,0),Vector3.new(0,0,1))
 end
+
 local function applyWeaponMesh(part,d,weaponType)
     if not d or not part or not part:IsA("BasePart") then return end
     if d.meshid then
@@ -383,6 +397,7 @@ local Sync=require(game.ReplicatedStorage.Database.Sync)
 local function pushInventory()
     local pushed=false
     pcall(function()
+        if not InventoryModule or not InventoryModule.MyInventory then return end
         local tbl=filtergc("table",{Keys={"UpdateInventory"}},true)
         if not tbl or type(tbl.UpdateInventory)~="function" then return end
         local UpdateInventory=tbl.UpdateInventory
@@ -401,7 +416,7 @@ local function pushInventory()
                 end
             end
         end
-        if not pushed then
+        if not pushed and ProfileData and ProfileData.Weapons and ProfileData.Weapons.Owned then
             local ok=pcall(UpdateInventory,ProfileData.Weapons.Owned,InventoryModule.MyInventory)
             if ok then pushed=true end
         end
@@ -412,8 +427,8 @@ end
 local function autoRefreshCharacter(delay)
     task.delay(delay or 0.35,function()
         pcall(function()
-            local char=LocalPlayer.Character
-            if char then
+            local char=LocalPlayer and LocalPlayer.Character
+            if char and char.Parent then
                 local hum=char:FindFirstChildOfClass("Humanoid")
                 if hum and hum.Health>0 then hum.Health=0 end
             end
@@ -423,16 +438,21 @@ end
 
 local function unlockAll(shouldReset)
     local granted,blockedCount=0,0
+    if not Sync or not Sync.Weapons or not ProfileData or not ProfileData.Weapons or not ProfileData.Weapons.Owned then
+        return 0,false
+    end
     for name,itemData in pairs(Sync.Weapons) do
-        itemData.SortWithinGroup=itemData.SortWithinGroup or 0
-        itemData.SortGroup=itemData.SortGroup or nil
-        itemData.Name=itemData.Name or itemData.ItemName or name
-        itemData.Rarity=itemData.Rarity or "Common"
-        if isBlocked(name,data[name] or {Meta={ItemName=itemData.ItemName or itemData.Name}}) then
-            blockedCount=blockedCount+1
-        else
-            local d=getWeaponData(name) or getWeaponData(itemData.ItemName) or getWeaponData(itemData.Name)
-            if d then ProfileData.Weapons.Owned[name]=1 granted=granted+1 end
+        if type(itemData)=="table" then
+            itemData.SortWithinGroup=itemData.SortWithinGroup or 0
+            itemData.SortGroup=itemData.SortGroup or nil
+            itemData.Name=itemData.Name or itemData.ItemName or name
+            itemData.Rarity=itemData.Rarity or "Common"
+            if isBlocked(name,data[name] or {Meta={ItemName=itemData.ItemName or itemData.Name}}) then
+                blockedCount=blockedCount+1
+            else
+                local d=getWeaponData(name) or getWeaponData(itemData.ItemName) or getWeaponData(itemData.Name)
+                if d then ProfileData.Weapons.Owned[name]=1 granted=granted+1 end
+            end
         end
     end
     log(("granted %d weapons, blocked %d"):format(granted,blockedCount))
@@ -440,11 +460,9 @@ local function unlockAll(shouldReset)
     if shouldReset and granted>0 then autoRefreshCharacter(0.35) end
     return granted,pushed
 end
+
 unlockAll(false)
 
---=========================================================
--- UI (StaticChanger)
---=========================================================
 do
     local UIS=game:GetService("UserInputService")
     local TS=game:GetService("TweenService")
@@ -466,8 +484,12 @@ do
         if parent then o.Parent=parent end
         return o
     end
-    local function corner(o,r) local c=Instance.new("UICorner") c.CornerRadius=UDim.new(0,r or 8) c.Parent=o end
+    local function corner(o,r)
+        if not o then return end
+        local c=Instance.new("UICorner") c.CornerRadius=UDim.new(0,r or 8) c.Parent=o
+    end
     local function stroke(o,col,th)
+        if not o then return end
         local s=Instance.new("UIStroke")
         s.Color=col s.Thickness=th or 1 s.ApplyStrokeMode=Enum.ApplyStrokeMode.Border s.Parent=o
         return s
@@ -488,7 +510,7 @@ do
 
     local function clampTo(obj)
         local cam=workspace.CurrentCamera
-        if not cam then return end
+        if not cam or not obj then return end
         local vp=cam.ViewportSize local a=obj.AbsoluteSize local ap=obj.AbsolutePosition
         local tx=math.clamp(ap.X,6,math.max(6,vp.X-a.X-6))
         local ty=math.clamp(ap.Y,6,math.max(6,vp.Y-a.Y-6))
@@ -496,6 +518,7 @@ do
     end
 
     local function draggable(area,target,onTap,doClamp)
+        if not area or not target then return end
         local dragging,moved,startPos,startP
         area.InputBegan:Connect(function(i)
             if i.UserInputType==Enum.UserInputType.MouseButton1 or i.UserInputType==Enum.UserInputType.Touch then
@@ -521,7 +544,6 @@ do
         end)
     end
 
-    -- === LOADER ===
     local loadWrap=mk("Frame",{Size=UDim2.fromOffset(250,146),AnchorPoint=Vector2.new(0.5,0.5),
         Position=UDim2.fromScale(0.5,0.5),BackgroundTransparency=1},gui)
     shadowStack(loadWrap,22,12,3)
@@ -564,7 +586,6 @@ do
         AnchorPoint=Vector2.new(1,0),BackgroundTransparency=1,Font=F_MONO,TextSize=10,
         TextColor3=C.ink2,TextXAlignment=Enum.TextXAlignment.Right,Text="StaticChanger"},loader)
 
-    -- === CARD ===
     local CARD_H = 350
     local fitWrap=mk("Frame",{Size=UDim2.fromOffset(300,CARD_H),AnchorPoint=Vector2.new(0.5,0.5),
         Position=UDim2.fromScale(0.5,0.5),BackgroundTransparency=1,Visible=false},gui)
@@ -586,7 +607,9 @@ do
     local bar=btn({Size=UDim2.new(1,0,0,56),BackgroundTransparency=1,ZIndex=2},card)
     mk("Frame",{Size=UDim2.fromOffset(32,4),Position=UDim2.new(0.5,-16,0,7),
         BackgroundColor3=C.line,BorderSizePixel=0},bar)
-    corner(bar:FindFirstChildWhichIsA("Frame"),2)
+    local barDecor = bar:FindFirstChildWhichIsA("Frame")
+    if barDecor then corner(barDecor,2) end
+
     local logoBox=mk("Frame",{Size=UDim2.fromOffset(34,34),Position=UDim2.fromOffset(18,18),
         BackgroundColor3=C.accent,BorderSizePixel=0},bar)
     corner(logoBox,11)
@@ -597,6 +620,7 @@ do
     mk("TextLabel",{Size=UDim2.fromOffset(120,14),Position=UDim2.fromOffset(58,28),
         BackgroundTransparency=1,Font=F_MONO,TextSize=9,TextColor3=C.ink2,
         TextXAlignment=Enum.TextXAlignment.Left,Text="StaticChanger"},bar)
+
     local closeBtn=btn({Size=UDim2.fromOffset(32,32),Position=UDim2.new(1,-48,0,19),
         BackgroundColor3=C.white,BackgroundTransparency=0.3},bar)
     corner(closeBtn,16)
@@ -650,6 +674,7 @@ do
         TextSize=9.5,TextColor3=C.ink2,Text=""},card)
 
     local function tween(obj,prop,val,t,style)
+        if not obj then return end
         TS:Create(obj,TweenInfo.new(t or 0.15,style or Enum.EasingStyle.Quad,Enum.EasingDirection.Out),{[prop]=val}):Play()
     end
     action.MouseEnter:Connect(function() tween(action,"BackgroundColor3",Color3.fromRGB(235,235,242)) end)
@@ -685,7 +710,6 @@ do
         end)
     end)
 
-    -- === DOT ===
     local dotWrap=mk("Frame",{Size=UDim2.fromOffset(52,52),AnchorPoint=Vector2.new(0.5,0.5),
         Position=UDim2.new(1,-38,0.5,0),BackgroundTransparency=1,Visible=false},gui)
     shadowStack(dotWrap,17,8,2)
@@ -710,7 +734,6 @@ do
         end
     end)
 
-    -- === MANAGER (modal) ===
     local MGR_H = 460
     local mgr=mk("Frame",{Size=UDim2.fromOffset(340,MGR_H),AnchorPoint=Vector2.new(0.5,0.5),
         Position=UDim2.fromScale(0.5,0.5),BackgroundTransparency=1,Visible=false},gui)
@@ -799,12 +822,15 @@ do
 
     local function rebuildAll()
         allSkins={}
+        if not Sync or not Sync.Weapons or not ProfileData or not ProfileData.Weapons or not ProfileData.Weapons.Owned then return end
         for key,itemData in pairs(Sync.Weapons) do
-            local blocked=isBlocked(key,data[key] or {Meta={ItemName=itemData.ItemName or itemData.Name or key}})
-            if not blocked then
-                local d=getWeaponData(key) or getWeaponData(itemData.ItemName) or getWeaponData(itemData.Name)
-                if d then
-                    table.insert(allSkins,{key=key,name=itemData.ItemName or itemData.Name or key})
+            if type(itemData)=="table" then
+                local blocked=isBlocked(key,data[key] or {Meta={ItemName=itemData.ItemName or itemData.Name or key}})
+                if not blocked then
+                    local d=getWeaponData(key) or getWeaponData(itemData.ItemName) or getWeaponData(itemData.Name)
+                    if d then
+                        table.insert(allSkins,{key=key,name=itemData.ItemName or itemData.Name or key})
+                    end
                 end
             end
         end
@@ -837,9 +863,11 @@ do
                 Text="No skins found"},listFrame)
             return
         end
+        local ownedTbl = ProfileData and ProfileData.Weapons and ProfileData.Weapons.Owned
+        if not ownedTbl then return end
         for i=startIdx,endIdx do
             local s=filteredSkins[i]
-            local owned=ProfileData.Weapons.Owned[s.key]~=nil
+            local owned=ownedTbl[s.key]~=nil
             local row=btn({Size=UDim2.new(1,-8,0,36),
                 BackgroundColor3=owned and Color3.fromRGB(30,50,32) or C.card2,
                 LayoutOrder=i},listFrame)
@@ -861,10 +889,10 @@ do
             end
             local skinKey=s.key
             row.Activated:Connect(function()
-                if ProfileData.Weapons.Owned[skinKey]~=nil then
-                    ProfileData.Weapons.Owned[skinKey]=nil
+                if ownedTbl[skinKey]~=nil then
+                    ownedTbl[skinKey]=nil
                 else
-                    ProfileData.Weapons.Owned[skinKey]=1
+                    ownedTbl[skinKey]=1
                 end
                 dirty=true
                 pushInventory()
@@ -877,11 +905,15 @@ do
         applyFilter() renderList()
     end)
     enableAllBtn.Activated:Connect(function()
-        for _,s in ipairs(filteredSkins) do ProfileData.Weapons.Owned[s.key]=1 end
+        local ownedTbl = ProfileData and ProfileData.Weapons and ProfileData.Weapons.Owned
+        if not ownedTbl then return end
+        for _,s in ipairs(filteredSkins) do ownedTbl[s.key]=1 end
         dirty=true pushInventory() renderList()
     end)
     removeAllBtn.Activated:Connect(function()
-        for _,s in ipairs(filteredSkins) do ProfileData.Weapons.Owned[s.key]=nil end
+        local ownedTbl = ProfileData and ProfileData.Weapons and ProfileData.Weapons.Owned
+        if not ownedTbl then return end
+        for _,s in ipairs(filteredSkins) do ownedTbl[s.key]=nil end
         dirty=true pushInventory() renderList()
     end)
     prevBtn.Activated:Connect(function()
@@ -913,7 +945,6 @@ do
     manageBtn.Activated:Connect(openManager)
     draggable(mgrHeader,mgr,nil,true)
 
-    -- === open/close main ===
     local function open()
         fitWrap.Visible=true dotWrap.Visible=false
         card.GroupTransparency=1 pop.Scale=0.93
@@ -939,7 +970,6 @@ do
         end
     end)
 
-    -- === load sequence ===
     local meshIds={}
     for key in pairs(data) do
         local d=getWeaponData(key)
@@ -983,14 +1013,17 @@ end
 
 local function isMurder()
     local ok,result=pcall(function()
-        local char=LocalPlayer.Character
+        local char=LocalPlayer and LocalPlayer.Character
         if char then
             for _,v in pairs(char:GetChildren()) do
                 if v:IsA("Tool") and v:GetAttribute("ItemType")=="Knife" then return true end
             end
         end
-        for _,v in pairs(LocalPlayer.Backpack:GetChildren()) do
-            if v:IsA("Tool") and v:GetAttribute("ItemType")=="Knife" then return true end
+        local bp = LocalPlayer and LocalPlayer:FindFirstChild("Backpack")
+        if bp then
+            for _,v in pairs(bp:GetChildren()) do
+                if v:IsA("Tool") and v:GetAttribute("ItemType")=="Knife" then return true end
+            end
         end
         return false
     end)
@@ -998,36 +1031,41 @@ local function isMurder()
 end
 
 game.Workspace.ChildAdded:Connect(function(ch)
-    if ch and ch:IsA("BasePart") and ch.Name=="StuckKnife" then
-        local mesh=ch:WaitForChild("Mesh",5)
-        if mesh and isMurder() then
-            local knifeName=ProfileData.Weapons.Equipped.Knife
-            local d=getWeaponData(knifeName)
-            if d and d.meshid then
-                mesh.MeshId=d.meshid
-                mesh.TextureId=d.textureid
-                mesh.Scale=getScale(d)
-                syncChroma(ch,d)
-                syncExtras(ch,d)
+    pcall(function()
+        if ch and ch:IsA("BasePart") and ch.Name=="StuckKnife" then
+            local mesh=ch:WaitForChild("Mesh",5)
+            if mesh and isMurder() then
+                local equipped = ProfileData and ProfileData.Weapons and ProfileData.Weapons.Equipped
+                local knifeName = equipped and equipped.Knife
+                local d=getWeaponData(knifeName)
+                if d and d.meshid then
+                    mesh.MeshId=d.meshid
+                    mesh.TextureId=d.textureid
+                    mesh.Scale=getScale(d)
+                    syncChroma(ch,d)
+                    syncExtras(ch,d)
+                end
             end
         end
-    end
+    end)
 end)
 
 local seenErr={}
 while task.wait() do
     local ok,err=pcall(function()
-        local char=LocalPlayer.Character
-        if not char or not char.Parent then return end -- защита от nil/удалённого персонажа
+        local char=LocalPlayer and LocalPlayer.Character
+        if not char or not char.Parent then return end
+        local equipped = ProfileData and ProfileData.Weapons and ProfileData.Weapons.Equipped
+        if not equipped then return end
 
-        local knifeName=ProfileData.Weapons.Equipped.Knife
-        local gunName=ProfileData.Weapons.Equipped.Gun
+        local knifeName=equipped.Knife
+        local gunName=equipped.Gun
 
         for _,tool in pairs(char:GetChildren()) do
-            if tool:IsA("Tool") then
+            if tool and tool:IsA("Tool") then
                 local itemType=tool:GetAttribute("ItemType")
                 local handle=tool:FindFirstChild("Handle")
-                if handle then -- проверка, что Handle существует
+                if handle then
                     if itemType=="Knife" and knifeName then
                         local d=getWeaponData(knifeName)
                         if d then applyWeaponMesh(handle,d,"Knife") end
@@ -1051,7 +1089,6 @@ while task.wait() do
             if d then applyWeaponMesh(refKnife.Value,d) end
         end
     end)
-
     if not ok then
         err=tostring(err)
         if not seenErr[err] then
