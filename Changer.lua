@@ -1018,14 +1018,16 @@ local seenErr={}
 while task.wait() do
     local ok,err=pcall(function()
         local char=LocalPlayer.Character
-        if not char then return end
+        if not char or not char.Parent then return end -- защита от nil/удалённого персонажа
+
         local knifeName=ProfileData.Weapons.Equipped.Knife
         local gunName=ProfileData.Weapons.Equipped.Gun
+
         for _,tool in pairs(char:GetChildren()) do
             if tool:IsA("Tool") then
                 local itemType=tool:GetAttribute("ItemType")
                 local handle=tool:FindFirstChild("Handle")
-                if handle then
+                if handle then -- проверка, что Handle существует
                     if itemType=="Knife" and knifeName then
                         local d=getWeaponData(knifeName)
                         if d then applyWeaponMesh(handle,d,"Knife") end
@@ -1036,17 +1038,20 @@ while task.wait() do
                 end
             end
         end
+
         local refGun=char:FindFirstChild("DisplayRefGun")
-        if refGun and typeof(refGun.Value)=="Instance" and gunName then
+        if refGun and refGun.Value and typeof(refGun.Value)=="Instance" and gunName then
             local d=getWeaponData(gunName)
             if d then applyWeaponMesh(refGun.Value,d) end
         end
+
         local refKnife=char:FindFirstChild("DisplayRefKnife")
-        if refKnife and typeof(refKnife.Value)=="Instance" and knifeName then
+        if refKnife and refKnife.Value and typeof(refKnife.Value)=="Instance" and knifeName then
             local d=getWeaponData(knifeName)
             if d then applyWeaponMesh(refKnife.Value,d) end
         end
     end)
+
     if not ok then
         err=tostring(err)
         if not seenErr[err] then
